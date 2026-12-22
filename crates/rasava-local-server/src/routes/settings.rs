@@ -18,7 +18,7 @@ use crate::db::{
     hash_secret, is_initialized, load_outlet_settings, pricing_mode_str, round_off_mode_str,
     DbError,
 };
-use crate::mdns::start_mdns_advertiser;
+use crate::mdns::refresh_mdns_advertiser;
 use crate::printer::render_escpos_for_payload;
 use crate::routes::{queue_outbox, AppState, API_VERSION};
 
@@ -261,16 +261,15 @@ pub async fn initialize_outlet(
         .await?;
 
     if state.listen_port > 0 {
-        let mut guard = state.mdns_daemon.lock().expect("mdns mutex poisoned");
-        if guard.is_none() {
-            *guard = start_mdns_advertiser(
-                &dto.hub_code,
-                &dto.outlet_code,
-                &dto.name,
-                API_VERSION,
-                state.listen_port,
-            );
-        }
+        refresh_mdns_advertiser(
+            &state.mdns_daemon,
+            &dto.hub_code,
+            &dto.outlet_code,
+            &dto.name,
+            API_VERSION,
+            state.listen_port,
+            true,
+        );
     }
     Ok(Json(dto))
 }
@@ -349,6 +348,17 @@ pub async fn update_settings(
             Ok(dto)
         })
         .await?;
+    if state.listen_port > 0 {
+        refresh_mdns_advertiser(
+            &state.mdns_daemon,
+            &updated.hub_code,
+            &updated.outlet_code,
+            &updated.name,
+            API_VERSION,
+            state.listen_port,
+            true,
+        );
+    }
     state.emit_topics(&["settings", "orders"], "SETTINGS_UPDATED", None, None, serde_json::json!({}));
     Ok(Json(updated))
 }

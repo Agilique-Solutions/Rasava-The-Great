@@ -38,15 +38,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let print_notify = Arc::new(Notify::new());
     spawn_print_worker(db.clone(), print_notify.clone());
 
-    let mdns_daemon = outlet_opt.as_ref().and_then(|outlet| {
-        start_mdns_advertiser(
+    let mdns_daemon = match outlet_opt.as_ref() {
+        Some(outlet) => start_mdns_advertiser(
             &outlet.hub_code,
             &outlet.outlet_code,
             &outlet.name,
             API_VERSION,
             port,
-        )
-    });
+            true,
+        ),
+        None => start_mdns_advertiser(
+            "rasava-setup",
+            "SETUP",
+            "Rasava Setup Hub",
+            API_VERSION,
+            port,
+            false,
+        ),
+    };
 
     let state = AppState {
         db,
