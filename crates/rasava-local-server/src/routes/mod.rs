@@ -172,6 +172,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/orders/{id}/comp-item", post(orders::comp_item))
         .route("/orders/{id}/void-item", post(orders::void_item))
         .route("/orders/{id}/cancel", post(orders::cancel_order))
+        .route("/orders/{id}/reopen", post(orders::reopen_order))
+        .route("/orders/{id}/settle", post(orders::settle_order))
         .route("/orders/{id}/invoice", post(orders::create_invoice))
         .route("/orders/{id}/invoices/preview-split", post(orders::preview_split_invoices))
         .route("/orders/{id}/invoices/split", post(orders::split_invoices))
@@ -180,6 +182,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/invoices/{id}/payments", post(orders::record_payments))
         .route("/invoices/{id}/refund", post(orders::refund_invoice))
         .route("/invoices/{id}/reprint", post(orders::reprint_invoice))
+        .route("/invoices/{id}/cancel", post(orders::cancel_invoice))
         .route("/invoices/{id}/credit-note", post(orders::issue_credit_note))
         // KDS
         .route("/kots", get(kots::list_kots))

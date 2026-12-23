@@ -18,58 +18,78 @@ export type PermissionCode =
 export type WorkspaceRouteId =
   | 'tables'
   | 'pos'
-  | 'kots'
   | 'orders'
-  | 'menu'
+  | 'kots'
   | 'customers'
   | 'reservations'
+  | 'waitlist'
+  | 'menu'
   | 'reports'
   | 'settings';
 
-export type NavGroupId = 'floor' | 'operations' | 'admin';
+export type NavGroupId = 'floor' | 'guests' | 'backoffice' | 'system';
 
 export interface RouteNavMeta {
   id: WorkspaceRouteId;
   title: string;
   group: NavGroupId;
   requiredAnyPermissions: PermissionCode[];
+  showInSidebar?: boolean;
 }
 
-export const NAV_GROUP_LABELS: Record<NavGroupId, string> = {
-  floor: 'Floor & Service',
-  operations: 'Guest & Catalog',
-  admin: 'Management',
+export const NAV_GROUP_LABELS: Record<Exclude<NavGroupId, 'system'>, string> = {
+  floor: 'Front of House',
+  guests: 'Guests & Bookings',
+  backoffice: 'Catalog & Supply',
 };
 
 export const ROUTE_MANIFEST: RouteNavMeta[] = [
-  { id: 'tables', title: 'Tables', group: 'floor', requiredAnyPermissions: ['pos.order'] },
-  { id: 'pos', title: 'Order Punch', group: 'floor', requiredAnyPermissions: ['pos.order'] },
-  { id: 'kots', title: 'Kitchen (KDS)', group: 'floor', requiredAnyPermissions: ['kds.manage'] },
+  { id: 'tables', title: 'Dining Tables', group: 'floor', requiredAnyPermissions: ['pos.order'] },
+  {
+    id: 'pos',
+    title: 'POS',
+    group: 'floor',
+    requiredAnyPermissions: ['pos.order'],
+    showInSidebar: false,
+  },
   {
     id: 'orders',
-    title: 'Orders & Bills',
+    title: 'Orders',
     group: 'floor',
     requiredAnyPermissions: ['pos.order', 'pos.settle'],
   },
-  { id: 'menu', title: 'Menu', group: 'operations', requiredAnyPermissions: ['menu.manage', 'pos.order'] },
+  { id: 'kots', title: 'Running KOTs', group: 'floor', requiredAnyPermissions: ['kds.manage'] },
   {
     id: 'customers',
-    title: 'Customers & Credit',
-    group: 'operations',
+    title: 'Customers and Credits',
+    group: 'guests',
     requiredAnyPermissions: ['customers.manage'],
   },
   {
     id: 'reservations',
-    title: 'Reservations & Waitlist',
-    group: 'operations',
+    title: 'Reservations',
+    group: 'guests',
     requiredAnyPermissions: ['reservations.manage'],
   },
-  { id: 'reports', title: 'Reports', group: 'admin', requiredAnyPermissions: ['reports.view'] },
+  {
+    id: 'waitlist',
+    title: 'Waitlist',
+    group: 'guests',
+    requiredAnyPermissions: ['reservations.manage'],
+  },
+  {
+    id: 'menu',
+    title: 'Menu Catalog',
+    group: 'backoffice',
+    requiredAnyPermissions: ['menu.manage', 'pos.order'],
+  },
+  { id: 'reports', title: 'Reports', group: 'backoffice', requiredAnyPermissions: ['reports.view'] },
   {
     id: 'settings',
     title: 'Settings',
-    group: 'admin',
+    group: 'system',
     requiredAnyPermissions: ['settings.manage', 'staff.manage'],
+    showInSidebar: false,
   },
 ];
 
@@ -93,7 +113,10 @@ export function hasAnyPermission(
 export function resolveDefaultRoute(
   session: Pick<LoginResponse, 'is_super_role' | 'permissions'> | null | undefined
 ): WorkspaceRouteId {
-  const first = ROUTE_MANIFEST.find((r) => hasAnyPermission(session, r.requiredAnyPermissions));
+  const first =
+    ROUTE_MANIFEST.find(
+      (r) => r.showInSidebar !== false && hasAnyPermission(session, r.requiredAnyPermissions)
+    ) ?? ROUTE_MANIFEST.find((r) => hasAnyPermission(session, r.requiredAnyPermissions));
   return first?.id ?? 'tables';
 }
 

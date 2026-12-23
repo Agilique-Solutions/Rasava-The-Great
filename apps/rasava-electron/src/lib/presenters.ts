@@ -123,6 +123,16 @@ export function getPaymentStatusDisplay(status: string): {
   }
 }
 
+export function isVoidKotStatus(kotStatus?: string | null): boolean {
+  const s = (kotStatus ?? '').trim().toUpperCase();
+  return s === 'VOID_AFTER_KOT' || s === 'VOIDED';
+}
+
+export function isCancelledInvoiceStatus(status?: string | null): boolean {
+  const s = (status ?? '').trim().toUpperCase();
+  return s === 'CANCELLED' || s === 'VOIDED';
+}
+
 export function getKotStatusDisplay(status: string): {
   label: string;
   variant: BadgeStatusVariant;
@@ -132,6 +142,8 @@ export function getKotStatusDisplay(status: string): {
       return { label: 'Ready', variant: 'success' };
     case 'SERVED':
       return { label: 'Served', variant: 'success' };
+    case 'VOID':
+    case 'VOID_AFTER_KOT':
     case 'VOIDED':
     case 'CANCELLED':
       return { label: 'Cancelled', variant: 'error' };

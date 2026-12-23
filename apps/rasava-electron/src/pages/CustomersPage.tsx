@@ -26,10 +26,10 @@ import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { useToast } from '@astryxdesign/core/Toast';
 import { MapPin, Pencil, Plus, Search, Trash2, Users, Wallet } from 'lucide-react';
-import { useDashboardToolbar } from '@/components/dashboard/DashboardToolbarContext';
 import { FormDialog } from '@/components/ui/FormDialog';
 import { SidePane } from '@/components/ui/SidePane';
 import { TablePagination } from '@/components/ui/TablePagination';
+import { WorkspaceHeader } from '@/components/ui/WorkspaceHeader';
 import { rasavaApi } from '@/lib/api';
 import { formatMinor } from '@/lib/permissions';
 import type { CustomerDto, LoginResponse, OutletSettingsDto } from '@/lib/types';
@@ -108,37 +108,6 @@ export function CustomersPage({
     setNotes(c.notes ?? '');
     setIsCustOpen(true);
   };
-
-  useDashboardToolbar({
-    label: 'Customers and Credits',
-    title: 'Customers and Credits',
-    endContent: (
-      <HStack gap={2} vAlign="center">
-        <TextInput
-          label="Search customers"
-          isLabelHidden
-          placeholder="Search name, phone..."
-          value={searchQuery}
-          onChange={(v) => {
-            setSearchQuery(v);
-            setPage(1);
-          }}
-          startIcon={Search}
-          hasClear
-          size="sm"
-          width={220}
-          autoComplete="off"
-        />
-        <Button
-          label="Add Customer"
-          variant="primary"
-          size="sm"
-          icon={<Icon icon={Plus} size="sm" />}
-          onClick={openNew}
-        />
-      </HStack>
-    ),
-  });
 
   const pendingCount = useMemo(
     () => customers.filter((c) => c.credit_balance_minor > 0).length,
@@ -367,6 +336,37 @@ export function CustomersPage({
     <>
       <Layout
         height="fill"
+        header={
+          <WorkspaceHeader
+            title="Customers & Credits"
+            endContent={
+              <HStack gap={2} vAlign="center">
+                <TextInput
+                  label="Search customers"
+                  isLabelHidden
+                  placeholder="Search name, phone..."
+                  value={searchQuery}
+                  onChange={(v) => {
+                    setSearchQuery(v);
+                    setPage(1);
+                  }}
+                  startIcon={Search}
+                  hasClear
+                  size="sm"
+                  width={220}
+                  autoComplete="off"
+                />
+                <Button
+                  label="Add Customer"
+                  variant="primary"
+                  size="sm"
+                  icon={<Icon icon={Plus} size="sm" />}
+                  onClick={openNew}
+                />
+              </HStack>
+            }
+          />
+        }
         content={
           <LayoutContent padding={4} isScrollable>
             <VStack gap={4} width="100%">

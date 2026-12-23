@@ -1246,7 +1246,8 @@ pub async fn ack_print_job(
     state
         .db
         .write(move |conn| {
-            let _ = load_auth_session(conn, &headers, &secret)?;
+            let session = load_auth_session(conn, &headers, &secret)?;
+            session.require(Permission::SettingsManage)?;
             let status = if req.success { "PRINTED" } else { "FAILED" };
             let updated = conn.execute(
                 "UPDATE print_jobs SET status = ?2, attempts = attempts + 1, last_error = ?3 WHERE id = ?1",

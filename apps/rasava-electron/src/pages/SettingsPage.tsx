@@ -18,7 +18,6 @@ import { Heading, Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { useToast } from '@astryxdesign/core/Toast';
 import { Database, Plus, Printer, Search, Shield, Trash2 } from 'lucide-react';
-import { useDashboardToolbar } from '@/components/dashboard/DashboardToolbarContext';
 import { FormDialog } from '@/components/ui/FormDialog';
 import { rasavaApi } from '@/lib/api';
 import { formatMinor, hasPermission } from '@/lib/permissions';
@@ -52,11 +51,6 @@ export function SettingsPage({
     canSettings ? 'OUTLET' : 'RBAC'
   );
   const [navQuery, setNavQuery] = useState('');
-
-  useDashboardToolbar({
-    label: 'Settings',
-    title: 'Settings',
-  });
 
   // Outlet form state
   const [name, setName] = useState('');
@@ -457,17 +451,22 @@ export function SettingsPage({
             aria-label="Settings sections"
             style={{ flexShrink: 0, width: 240 }}
             topContent={
-              <TextInput
-                label="Filter settings"
-                isLabelHidden
-                placeholder="Search settings..."
-                value={navQuery}
-                onChange={setNavQuery}
-                startIcon={Search}
-                hasClear
-                size="sm"
-                width="100%"
-              />
+              <VStack gap={2} width="100%">
+                <Heading level={4} weight="semibold">
+                  Settings
+                </Heading>
+                <TextInput
+                  label="Filter settings"
+                  isLabelHidden
+                  placeholder="Search settings..."
+                  value={navQuery}
+                  onChange={setNavQuery}
+                  startIcon={Search}
+                  hasClear
+                  size="sm"
+                  width="100%"
+                />
+              </VStack>
             }
           >
             <VStack gap={3} width="100%">

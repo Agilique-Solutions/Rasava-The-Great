@@ -25,21 +25,29 @@ pub fn format_minor(amount_minor: i64, currency_symbol: &str, decimals: u8) -> S
     )
 }
 
+/// Replaces non-ASCII currency glyphs for basic ESC/POS printers without codepage switching.
+fn escpos_ascii(text: &str) -> Vec<u8> {
+    text.replace('₹', "Rs.").into_bytes()
+}
+
 /// Renders ESC/POS ticket bytes dynamically from structured job JSON and DB `PrintProfileDto`.
-pub fn build_escpos_ticket(header: &str, lines: &[String], width_chars: usize) -> Vec<u8> {
+pub fn build_escpos_ticket(header: &str, lines: &[String], width_chars: usize, open_drawer: bool) -> Vec<u8> {
     let sep = "-".repeat(width_chars.clamp(24, 64));
     let mut buf = Vec::with_capacity(384);
     buf.extend_from_slice(&[0x1B, 0x40]); // ESC @ initialize
+    if open_drawer {
+        buf.extend_from_slice(&[0x1B, 0x70, 0x00, 0x19, 0xFA]); // ESC p drawer kick
+    }
     buf.extend_from_slice(&[0x1B, 0x61, 0x01]); // center align
     buf.extend_from_slice(&[0x1B, 0x45, 0x01]); // bold on
-    buf.extend_from_slice(header.as_bytes());
+    buf.extend_from_slice(&escpos_ascii(header));
     buf.push(b'\n');
     buf.extend_from_slice(&[0x1B, 0x45, 0x00]); // bold off
     buf.extend_from_slice(&[0x1B, 0x61, 0x00]); // left align
     buf.extend_from_slice(sep.as_bytes());
     buf.push(b'\n');
     for line in lines {
-        buf.extend_from_slice(line.as_bytes());
+        buf.extend_from_slice(&escpos_ascii(line));
         buf.push(b'\n');
     }
     buf.extend_from_slice(sep.as_bytes());
@@ -76,6 +84,9 @@ pub fn render_escpos_for_payload(
                 let tbl = payload["table_code"].as_str().unwrap_or("Counter");
                 lines.push(format!("Order: {ord_no}  Table: {tbl}"));
             }
+            if let Some(ord_note) = payload["order_note"].as_str().filter(|s| !s.trim().is_empty()) {
+                lines.push(format!("Note: {}", ord_note.trim()));
+            }
             if let Some(items) = payload["items"].as_array() {
                 for item in items {
                     let name = item["name"].as_str().unwrap_or("Item");
@@ -106,9 +117,19 @@ pub fn render_escpos_for_payload(
             }
         }
         "BILL" => {
+            if let Some(copy_no) = payload["reprint_copy"].as_i64().filter(|&n| n > 0) {
+                lines.push(format!("*** DUPLICATE COPY #{copy_no} ***"));
+            }
             if let Some(inv_no) = payload["invoice_number"].as_str() {
                 let supply = payload["supply_type"].as_str().unwrap_or("");
                 lines.push(format!("Invoice: {inv_no} ({supply})"));
+            }
+            if let Some(split_lbl) = payload["split_label"].as_str().filter(|s| !s.trim().is_empty()) {
+                lines.push(format!("Split: {split_lbl}"));
+            }
+            if let Some(ord_no) = payload["order_number"].as_str() {
+                let tbl = payload["table_code"].as_str().unwrap_or("Counter");
+                lines.push(format!("Order: {ord_no}  Table: {tbl}"));
             }
             if !outlet.license_no.trim().is_empty() {
                 let label = if outlet.license_label.trim().is_empty() {
@@ -143,6 +164,12 @@ pub fn render_escpos_for_payload(
                     ));
                 }
             }
+            if let Some(sub) = payload["taxable_minor"].as_i64() {
+                lines.push(format!(
+                    "Subtotal: {}",
+                    format_minor(sub, &outlet.currency_symbol, outlet.minor_unit_decimals)
+                ));
+            }
             if profile.is_none_or(|p| p.show_tax_breakdown)
                 && let Some(bd) = payload["tax_breakdown"].as_array()
             {
@@ -154,6 +181,12 @@ pub fn render_escpos_for_payload(
                         format_minor(amt, &outlet.currency_symbol, outlet.minor_unit_decimals)
                     ));
                 }
+            }
+            if let Some(ro) = payload["round_off_minor"].as_i64().filter(|&v| v != 0) {
+                lines.push(format!(
+                    "Round Off: {}",
+                    format_minor(ro, &outlet.currency_symbol, outlet.minor_unit_decimals)
+                ));
             }
             let total_minor = payload["total_minor"].as_i64().unwrap_or(0);
             lines.push(format!(
@@ -172,7 +205,7 @@ pub fn render_escpos_for_payload(
         lines.push(footer.to_string());
     }
 
-    build_escpos_ticket(header_title, &lines, width_chars)
+    build_escpos_ticket(header_title, &lines, width_chars, false)
 }
 
 pub fn spawn_print_worker(db: LocalDb, notify: std::sync::Arc<Notify>) {
@@ -233,6 +266,15 @@ async fn process_pending_print_jobs(db: &LocalDb) -> Result<(), String> {
         };
 
         let (Some(ip), Some(port)) = (&printer.ip_address, printer.port) else {
+            let _ = db
+                .write(move |conn| {
+                    conn.execute(
+                        "UPDATE print_jobs SET status = 'FAILED', attempts = attempts + 1, last_error = 'missing TCP_9100 ip/port' WHERE id = ?1",
+                        rusqlite::params![job_id],
+                    )?;
+                    Ok(())
+                })
+                .await;
             continue;
         };
 
@@ -307,10 +349,11 @@ async fn send_raw_tcp(addr: &str, blob: &[u8]) -> Result<(), String> {
         .map_err(|_| format!("connect timeout to {addr}"))?
         .map_err(|e| format!("connect error to {addr}: {e}"))?;
     let mut stream = connect;
-    stream
-        .write_all(blob)
+    tokio::time::timeout(Duration::from_millis(2000), stream.write_all(blob))
         .await
+        .map_err(|_| format!("write timeout to {addr}"))?
         .map_err(|e| format!("write error to {addr}: {e}"))?;
+    let _ = stream.flush().await;
     debug!("sent {} ESC/POS bytes to {}", blob.len(), addr);
     Ok(())
 }

@@ -304,10 +304,13 @@ pub async fn delete_address(
         .write(move |conn| {
             let session = load_auth_session(conn, &headers, &secret)?;
             session.require(Permission::CustomersManage)?;
-            conn.execute(
+            let affected = conn.execute(
                 "DELETE FROM customer_addresses WHERE id = ?1 AND customer_id = ?2",
                 rusqlite::params![addr_id, id],
             )?;
+            if affected == 0 {
+                return Err(DbError::NotFound("customer address not found".into()));
+            }
             Ok(())
         })
         .await?;
@@ -390,15 +393,31 @@ pub async fn settle_credit(
                 ));
             }
 
-            let updated_rows = tx.execute(
+            let current_balance: i64 = tx
+                .query_row(
+                    "SELECT credit_balance_minor FROM customers WHERE id = ?1",
+                    rusqlite::params![id],
+                    |r| r.get(0),
+                )
+                .map_err(|_| DbError::NotFound("customer not found".into()))?;
+            if current_balance <= 0 {
+                return Err(DbError::BadRequest(
+                    "customer has no outstanding credit balance to settle".into(),
+                ));
+            }
+            if req.amount_minor > current_balance {
+                return Err(DbError::BadRequest(format!(
+                    "settlement amount ({}) exceeds outstanding credit balance ({})",
+                    req.amount_minor, current_balance
+                )));
+            }
+
+            tx.execute(
                 "UPDATE customers
-                 SET credit_balance_minor = MAX(0, credit_balance_minor - ?2), updated_at = ?3
+                 SET credit_balance_minor = credit_balance_minor - ?2, updated_at = ?3
                  WHERE id = ?1",
                 rusqlite::params![id, req.amount_minor, now],
             )?;
-            if updated_rows == 0 {
-                return Err(DbError::NotFound("customer not found".into()));
-            }
             tx.execute(
                 "INSERT INTO customer_ledger (id, customer_id, entry_type, amount_minor, tender_type, note, created_at)
                  VALUES (?1, ?2, 'CREDIT_PAYMENT', ?3, ?4, ?5, ?6)",
@@ -411,6 +430,12 @@ pub async fn settle_credit(
                     now
                 ],
             )?;
+            if current_balance == req.amount_minor {
+                tx.execute(
+                    "UPDATE orders SET credit_due_date = NULL WHERE customer_id = ?1",
+                    rusqlite::params![id],
+                )?;
+            }
             let updated = load_customer_by_id(&tx, &id)?;
             queue_outbox(&tx, "CREDIT_SETTLEMENT", serde_json::to_value(&updated)?, &now)?;
             tx.commit()?;

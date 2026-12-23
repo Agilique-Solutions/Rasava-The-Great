@@ -1,4 +1,4 @@
-import { useEffect, useState, type ComponentType, type ReactNode } from 'react';
+import { useState, type ComponentType, type ReactNode } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { AppShell } from '@astryxdesign/core/AppShell';
 import { Avatar } from '@astryxdesign/core/Avatar';
@@ -12,7 +12,6 @@ import {
   DropdownMenuItem,
 } from '@astryxdesign/core/DropdownMenu';
 import { Icon } from '@astryxdesign/core/Icon';
-import { IconButton } from '@astryxdesign/core/IconButton';
 import {
   HStack,
   Layout,
@@ -20,17 +19,14 @@ import {
   LayoutFooter,
   VStack,
 } from '@astryxdesign/core/Layout';
-import { NavIcon } from '@astryxdesign/core/NavIcon';
 import {
   SideNav,
-  SideNavHeading,
   SideNavItem,
   SideNavSection,
   useSideNavCollapse,
   useSideNavRenderMode,
 } from '@astryxdesign/core/SideNav';
 import { Heading, Text } from '@astryxdesign/core/Text';
-import { StatusDot } from '@astryxdesign/core/StatusDot';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { useToast } from '@astryxdesign/core/Toast';
 import {
@@ -38,11 +34,10 @@ import {
   BookOpenText,
   CalendarClock,
   ClipboardList,
+  Clock,
   Flame,
   KeyRound,
   LogOut,
-  Maximize2,
-  Minimize2,
   Plus,
   Server,
   Settings,
@@ -51,11 +46,7 @@ import {
   Users,
   UtensilsCrossed,
 } from 'lucide-react';
-import { RasavaLogo } from '@/icons';
-import {
-  DashboardToolbar,
-  DashboardToolbarProvider,
-} from '@/components/dashboard/DashboardToolbarContext';
+import { WindowTitleBar } from '@/components/WindowTitleBar';
 import { rasavaApi } from '@/lib/api';
 import {
   hasAnyPermission,
@@ -75,11 +66,12 @@ import type {
 const ROUTE_ICONS: Record<WorkspaceRouteId, ComponentType<{ className?: string }>> = {
   tables: UtensilsCrossed,
   pos: ShoppingBag,
-  kots: Flame,
   orders: ClipboardList,
-  menu: BookOpenText,
+  kots: Flame,
   customers: Users,
   reservations: CalendarClock,
+  waitlist: Clock,
+  menu: BookOpenText,
   reports: BarChart3,
   settings: Settings,
 };
@@ -96,7 +88,6 @@ export interface DashboardShellProps {
   onOpenServerConfig: () => void;
   onSessionChanged: (next: LoginResponse) => void;
   onLoggedOut: () => void;
-  toolbarEndContent?: ReactNode;
   children: ReactNode;
 }
 
@@ -155,6 +146,7 @@ function SideNavCreateMenu({
 function SideNavUserMenu({
   config,
   session,
+  activeRoute,
   onSelectRoute,
   onOpenServerConfig,
   onSessionChanged,
@@ -162,6 +154,7 @@ function SideNavUserMenu({
 }: {
   config: TerminalConfig;
   session: LoginResponse;
+  activeRoute: WorkspaceRouteId;
   onSelectRoute: (route: WorkspaceRouteId) => void;
   onOpenServerConfig: () => void;
   onSessionChanged: (next: LoginResponse) => void;
@@ -253,6 +246,7 @@ function SideNavUserMenu({
           <DropdownMenuItem
             icon={Settings}
             label="Settings"
+            isDisabled={activeRoute === 'settings'}
             onClick={() => onSelectRoute('settings')}
           />
         )}
@@ -351,20 +345,9 @@ export function DashboardShell({
   onOpenServerConfig,
   onSessionChanged,
   onLoggedOut,
-  toolbarEndContent,
   children,
 }: DashboardShellProps) {
-  const [isFullscreen, setIsFullscreen] = useState(false);
-
-  useEffect(() => {
-    const bridge = window.rasavaElectron;
-    if (!bridge) return;
-    void bridge.getWindowState().then((st) => setIsFullscreen(st.isFullScreen));
-    return bridge.onWindowStateChanged((st) => setIsFullscreen(st.isFullScreen));
-  }, []);
-
-  const groups: NavGroupId[] = ['floor', 'operations', 'admin'];
-  const activeMeta = ROUTE_MANIFEST.find((r) => r.id === activeRoute);
+  const groups: Array<Exclude<NavGroupId, 'system'>> = ['floor', 'guests', 'backoffice'];
 
   const badgeById: Partial<Record<WorkspaceRouteId, ReactNode>> = {
     orders:
@@ -378,154 +361,80 @@ export function DashboardShell({
   };
 
   return (
-    <DashboardToolbarProvider>
-      <AppShell
-        variant="elevated"
-        contentPadding={0}
-        height="fill"
-        sideNav={
-          <SideNav
-            collapsible={{ defaultIsCollapsed: false }}
-            header={
-              <SideNavHeading
-                icon={
-                  <NavIcon
-                    icon={<Icon icon={RasavaLogo} size="md" />}
-                    style={{ width: 32, height: 32 }}
-                  />
-                }
-                heading={outlet?.name || 'Rasava'}
-                subheading={outlet ? `${outlet.country_code} · ${outlet.currency_code}` : 'POS Terminal'}
-                headingHref="#tables"
-                as={({ href, className, style, children: linkChildren }) => (
-                  <a
-                    href={href}
-                    className={className}
-                    style={style}
-                    onClick={(e) => {
-                      e.preventDefault();
-                      onSelectRoute('tables');
-                    }}
-                  >
-                    {linkChildren}
-                  </a>
-                )}
+    <AppShell
+      variant="elevated"
+      contentPadding={0}
+      height="fill"
+      topNav={
+        window.rasavaElectron ? <WindowTitleBar surfaceMode="transparent" /> : undefined
+      }
+      banner={
+        wsStatus === 'disconnected' ? (
+          <Banner
+            status="warning"
+            container="section"
+            title="Live connection to Rasava Hub interrupted"
+            description={`Reconnecting to ${config.serverUrl}. Live table, order, and KDS updates will resume automatically.`}
+            endContent={
+              <Button
+                label="Switch Hub"
+                variant="ghost"
+                size="sm"
+                onClick={onOpenServerConfig}
               />
             }
-            topContent={
-              <SideNavCreateMenu
-                session={session}
-                outlet={outlet}
-                onSelectRoute={onSelectRoute}
-              />
-            }
-            footerIcons={
-              <SideNavUserMenu
-                config={config}
-                session={session}
-                onSelectRoute={(r) => onSelectRoute(r)}
-                onOpenServerConfig={onOpenServerConfig}
-                onSessionChanged={onSessionChanged}
-                onLoggedOut={onLoggedOut}
-              />
-            }
-          >
-            {groups.map((group) => {
-              const visible = ROUTE_MANIFEST.filter(
-                (item) =>
-                  item.group === group && hasAnyPermission(session, item.requiredAnyPermissions)
-              );
-              if (visible.length === 0) return null;
-              return (
-                <SideNavSection key={group} title={NAV_GROUP_LABELS[group]}>
-                  {visible.map((item) => (
-                    <SideNavItem
-                      key={item.id}
-                      label={item.title}
-                      icon={ROUTE_ICONS[item.id]}
-                      isSelected={activeRoute === item.id}
-                      endContent={badgeById[item.id]}
-                      onClick={() => onSelectRoute(item.id)}
-                    />
-                  ))}
-                </SideNavSection>
-              );
-            })}
-          </SideNav>
-        }
-      >
-        <Layout
-          height="fill"
-          header={
-            <DashboardToolbar
-              fallbackTitle={activeMeta?.title ?? 'Workspace'}
-              trailingExtra={
-                <HStack gap={1.5} vAlign="center">
-                  {toolbarEndContent}
-                  <Button
-                    label={
-                      wsStatus === 'connected'
-                        ? config.hubCode || 'LAN Hub'
-                        : wsStatus === 'connecting'
-                          ? 'Connecting...'
-                          : 'Hub Offline'
-                    }
-                    variant="ghost"
-                    size="sm"
-                    icon={
-                      <StatusDot
-                        variant={
-                          wsStatus === 'connected'
-                            ? 'success'
-                            : wsStatus === 'connecting'
-                              ? 'warning'
-                              : 'error'
-                        }
-                        label="Hub connection status"
-                      />
-                    }
-                    onClick={onOpenServerConfig}
-                  />
-                  {window.rasavaElectron && (
-                    <IconButton
-                      icon={<Icon icon={isFullscreen ? Minimize2 : Maximize2} size="sm" />}
-                      label={isFullscreen ? 'Exit Fullscreen (F11)' : 'Fullscreen POS Mode (F11)'}
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => void window.rasavaElectron?.toggleFullscreen()}
-                    />
-                  )}
-                </HStack>
-              }
+          />
+        ) : undefined
+      }
+      sideNav={
+        <SideNav
+          collapsible={{ defaultIsCollapsed: false }}
+          topContent={
+            <SideNavCreateMenu
+              session={session}
+              outlet={outlet}
+              onSelectRoute={onSelectRoute}
             />
           }
-          content={
-            <LayoutContent padding={0} isScrollable={false}>
-              <Layout height="fill">
-                {wsStatus === 'disconnected' && (
-                  <Banner
-                    status="warning"
-                    container="section"
-                    title="Live connection to Rasava Hub interrupted"
-                    description={`Reconnecting to ${config.serverUrl}. Live table, order, and KDS updates will resume automatically.`}
-                    endContent={
-                      <Button
-                        label="Switch Hub"
-                        variant="ghost"
-                        size="sm"
-                        onClick={onOpenServerConfig}
-                      />
-                    }
-                  />
-                )}
-                <LayoutContent padding={0} isScrollable={false}>
-                  {children}
-                </LayoutContent>
-              </Layout>
-            </LayoutContent>
+          footerIcons={
+            <SideNavUserMenu
+              config={config}
+              session={session}
+              activeRoute={activeRoute}
+              onSelectRoute={(r) => onSelectRoute(r)}
+              onOpenServerConfig={onOpenServerConfig}
+              onSessionChanged={onSessionChanged}
+              onLoggedOut={onLoggedOut}
+            />
           }
-        />
-      </AppShell>
-    </DashboardToolbarProvider>
+        >
+          {groups.map((group) => {
+            const visible = ROUTE_MANIFEST.filter(
+              (item) =>
+                item.group === group &&
+                item.showInSidebar !== false &&
+                hasAnyPermission(session, item.requiredAnyPermissions)
+            );
+            if (visible.length === 0) return null;
+            return (
+              <SideNavSection key={group} title={NAV_GROUP_LABELS[group]}>
+                {visible.map((item) => (
+                  <SideNavItem
+                    key={item.id}
+                    label={item.title}
+                    icon={ROUTE_ICONS[item.id]}
+                    isSelected={activeRoute === item.id}
+                    endContent={badgeById[item.id]}
+                    onClick={() => onSelectRoute(item.id)}
+                  />
+                ))}
+              </SideNavSection>
+            );
+          })}
+        </SideNav>
+      }
+    >
+      {children}
+    </AppShell>
   );
 }

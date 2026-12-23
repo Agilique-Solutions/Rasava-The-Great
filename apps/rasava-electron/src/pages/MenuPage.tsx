@@ -21,10 +21,10 @@ import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { useToast } from '@astryxdesign/core/Toast';
 import { Edit3, Layers, Plus, Search, Trash2 } from 'lucide-react';
-import { useDashboardToolbar } from '@/components/dashboard/DashboardToolbarContext';
 import { DietaryIcon } from '@/components/ui/DietaryIcon';
 import { FormDialog } from '@/components/ui/FormDialog';
 import { TablePagination } from '@/components/ui/TablePagination';
+import { WorkspaceHeader } from '@/components/ui/WorkspaceHeader';
 import { rasavaApi } from '@/lib/api';
 import { formatMinor, hasPermission } from '@/lib/permissions';
 import type {
@@ -134,49 +134,6 @@ export function MenuPage({
     setItemChannelPrices(chMap);
     setIsItemOpen(true);
   };
-
-  useDashboardToolbar({
-    label: 'Menu Catalogue',
-    title: 'Menu Catalogue',
-    endContent: (
-      <HStack gap={2} vAlign="center">
-        <TextInput
-          label="Search dishes"
-          isLabelHidden
-          placeholder="Search dish, code, category..."
-          value={searchQuery}
-          onChange={(v) => {
-            setSearchQuery(v);
-            setPage(1);
-          }}
-          startIcon={Search}
-          hasClear
-          size="sm"
-          width={220}
-          autoComplete="off"
-        />
-        {canManage && (
-          <>
-            <Button
-              label="Categories"
-              variant="secondary"
-              size="sm"
-              icon={<Icon icon={Layers} size="sm" />}
-              onClick={() => setIsCatOpen(true)}
-            />
-            <Button
-              label="Add Dish"
-              variant="primary"
-              size="sm"
-              icon={<Icon icon={Plus} size="sm" />}
-              isDisabled={categories.length === 0}
-              onClick={openNewItem}
-            />
-          </>
-        )}
-      </HStack>
-    ),
-  });
 
   const toggleAvailMutation = useMutation({
     mutationFn: ({ id, avail }: { id: string; avail: boolean }) =>
@@ -411,6 +368,49 @@ export function MenuPage({
     <>
       <Layout
         height="fill"
+        header={
+          <WorkspaceHeader
+            title="Menu Catalogue"
+            endContent={
+              <HStack gap={2} vAlign="center">
+                <TextInput
+                  label="Search dishes"
+                  isLabelHidden
+                  placeholder="Search dish, code, category..."
+                  value={searchQuery}
+                  onChange={(v) => {
+                    setSearchQuery(v);
+                    setPage(1);
+                  }}
+                  startIcon={Search}
+                  hasClear
+                  size="sm"
+                  width={220}
+                  autoComplete="off"
+                />
+                {canManage && (
+                  <>
+                    <Button
+                      label="Categories"
+                      variant="secondary"
+                      size="sm"
+                      icon={<Icon icon={Layers} size="sm" />}
+                      onClick={() => setIsCatOpen(true)}
+                    />
+                    <Button
+                      label="Add Dish"
+                      variant="primary"
+                      size="sm"
+                      icon={<Icon icon={Plus} size="sm" />}
+                      isDisabled={categories.length === 0}
+                      onClick={openNewItem}
+                    />
+                  </>
+                )}
+              </HStack>
+            }
+          />
+        }
         content={
           <LayoutContent padding={4} isScrollable>
             <VStack gap={4} width="100%">

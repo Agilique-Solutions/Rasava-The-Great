@@ -169,29 +169,44 @@ pub fn prorate_minor(total_discount: i64, amounts: &[i64]) -> CoreResult<Vec<i64
 }
 
 fn round_div_i128(num: i128, den: i128) -> i64 {
-    ((num + (den / 2)) / den) as i64
+    if num >= 0 {
+        ((num + (den / 2)) / den) as i64
+    } else {
+        -((-num + (den / 2)) / den) as i64
+    }
+}
+
+/// Computes integer minor-unit amount for `qty_thousandths` (1000 = 1 unit) with half-up rounding.
+pub fn line_amount_minor(unit_price_minor: i64, qty_thousandths: i64) -> i64 {
+    round_div_i128(
+        i128::from(unit_price_minor) * i128::from(qty_thousandths),
+        1_000,
+    )
 }
 
 pub fn apply_round_off(raw_minor: i64, mode: RoundOffMode, minor_decimals: u8) -> (i64, i64) {
     let unit = 10_i64.pow(u32::from(minor_decimals));
-    let rounded = match mode {
-        RoundOffMode::None => raw_minor,
+    let sign = raw_minor.signum();
+    let abs_raw = raw_minor.abs();
+    let rounded_abs = match mode {
+        RoundOffMode::None => abs_raw,
         RoundOffMode::NearestWhole => {
             if unit <= 1 {
-                raw_minor
+                abs_raw
             } else {
-                ((raw_minor + (unit / 2)) / unit) * unit
+                ((abs_raw + (unit / 2)) / unit) * unit
             }
         }
         RoundOffMode::NearestHalf => {
             let half = unit / 2;
             if half <= 1 {
-                raw_minor
+                abs_raw
             } else {
-                ((raw_minor + (half / 2)) / half) * half
+                ((abs_raw + (half / 2)) / half) * half
             }
         }
     };
+    let rounded = rounded_abs * sign;
     (rounded, rounded - raw_minor)
 }
 
@@ -500,5 +515,13 @@ mod tests {
         assert_eq!(summary.breakdown[0].taxable_minor, 20_000);
         assert_eq!(summary.breakdown[0].amount_minor, 500);
         assert_eq!(summary.breakdown[1].amount_minor, 500);
+    }
+
+    #[test]
+    fn line_amount_and_negative_round_off_behave_accurately() {
+        assert_eq!(line_amount_minor(10_005, 500), 5_003);
+        assert_eq!(line_amount_minor(33_333, 333), 11_100);
+        assert_eq!(apply_round_off(-10_040, RoundOffMode::NearestWhole, 2), (-10_000, 40));
+        assert_eq!(apply_round_off(-10_060, RoundOffMode::NearestWhole, 2), (-10_100, -40));
     }
 }

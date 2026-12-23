@@ -41,11 +41,11 @@ import {
   Trash2,
   UtensilsCrossed,
 } from 'lucide-react';
-import { useDashboardToolbar } from '@/components/dashboard/DashboardToolbarContext';
 import { TableCard } from '@/components/tables/TableCard';
 import { FormDialog } from '@/components/ui/FormDialog';
 import { LogoLoading } from '@/components/ui/LogoLoading';
 import { TablePagination } from '@/components/ui/TablePagination';
+import { WorkspaceHeader } from '@/components/ui/WorkspaceHeader';
 import { rasavaApi } from '@/lib/api';
 import { hasPermission } from '@/lib/permissions';
 import { getKotStatusDisplay } from '@/lib/presenters';
@@ -128,36 +128,6 @@ export function TablesWorkspace({
   const { data: sections = [] } = useQuery({
     queryKey: ['tables', 'sections', serverUrl],
     queryFn: () => rasavaApi.listFloorSections(serverUrl, session.token),
-  });
-
-  useDashboardToolbar({
-    label: 'Dining Tables',
-    title: 'Dining Tables',
-    endContent: (
-      <HStack gap={2} vAlign="center">
-        <TextInput
-          label="Search Tables"
-          isLabelHidden
-          value={searchQuery}
-          onChange={setSearchQuery}
-          placeholder="Search table #, section..."
-          startIcon={Search}
-          hasClear
-          size="sm"
-          width={220}
-          autoComplete="off"
-        />
-        {canEditFloor && (
-          <Button
-            label={isEditMode ? 'Done Editing' : 'Edit Floor'}
-            variant={isEditMode ? 'primary' : 'secondary'}
-            size="sm"
-            icon={<Icon icon={isEditMode ? Check : Pencil} size="sm" />}
-            onClick={() => setIsEditMode((v) => !v)}
-          />
-        )}
-      </HStack>
-    ),
   });
 
   const vacantTables = useMemo(
@@ -330,7 +300,10 @@ export function TablesWorkspace({
       version?: number;
     }) => {
       if (kind === 'serve') return rasavaApi.markTableServed(serverUrl, session.token, tableId);
-      if (kind === 'vacate') return rasavaApi.vacateTable(serverUrl, session.token, tableId);
+      if (kind === 'vacate')
+        return rasavaApi.vacateTable(serverUrl, session.token, tableId, {
+          expected_version: version,
+        });
       if (kind === 'unmerge') return rasavaApi.unmergeTable(serverUrl, session.token, tableId);
       if (kind === 'delete') return rasavaApi.deleteTable(serverUrl, session.token, tableId);
       return rasavaApi.reopenTable(serverUrl, session.token, tableId, { expected_version: version });
@@ -339,7 +312,8 @@ export function TablesWorkspace({
       invalidateFloorAndOrders(queryClient);
       toast({ body: 'Table updated' });
     },
-    onError: (err) => toast({ body: err instanceof Error ? err.message : 'Action failed' }),
+    onError: (err) =>
+      toast({ type: 'error', body: err instanceof Error ? err.message : 'Action failed' }),
   });
 
   const addSectionMutation = useMutation({
@@ -418,7 +392,41 @@ export function TablesWorkspace({
   });
 
   return (
-    <LayoutContent padding={4} isScrollable>
+    <>
+      <Layout
+        height="fill"
+        header={
+          <WorkspaceHeader
+            title="Dining Tables"
+            endContent={
+              <HStack gap={2} vAlign="center">
+                <TextInput
+                  label="Search Tables"
+                  isLabelHidden
+                  value={searchQuery}
+                  onChange={setSearchQuery}
+                  placeholder="Search table #, section..."
+                  startIcon={Search}
+                  hasClear
+                  size="sm"
+                  width={220}
+                  autoComplete="off"
+                />
+                {canEditFloor && (
+                  <Button
+                    label={isEditMode ? 'Done Editing' : 'Edit Floor'}
+                    variant={isEditMode ? 'primary' : 'secondary'}
+                    size="sm"
+                    icon={<Icon icon={isEditMode ? Check : Pencil} size="sm" />}
+                    onClick={() => setIsEditMode((v) => !v)}
+                  />
+                )}
+              </HStack>
+            }
+          />
+        }
+        content={
+          <LayoutContent padding={4} isScrollable>
       <VStack gap={4} width="100%">
         {actionError && (
           <Banner
@@ -603,6 +611,9 @@ export function TablesWorkspace({
           </VStack>
         )}
       </VStack>
+          </LayoutContent>
+        }
+      />
 
       <FormDialog
         isOpen={Boolean(seatTarget)}
@@ -709,19 +720,22 @@ export function TablesWorkspace({
         isOpen={Boolean(vacateTarget)}
         onClose={() => setVacateTarget(null)}
         title={`Vacate Table ${vacateTarget?.table_code ?? ''}?`}
-        subtitle="Clears active table assignment so a new party can be seated."
+        subtitle="Releases table assignment back to Vacant when its order is settled or closed."
         submitLabel="Vacate Table"
         submitVariant="destructive"
         isSubmitting={tableActionMutation.isPending}
         onSubmit={() => {
           if (!vacateTarget) return;
           const id = vacateTarget.id;
+          const version = vacateTarget.version;
           setVacateTarget(null);
-          tableActionMutation.mutate({ kind: 'vacate', tableId: id });
+          tableActionMutation.mutate({ kind: 'vacate', tableId: id, version });
         }}
       >
         <Text type="body" size="sm">
-          Are you sure you want to vacate {vacateTarget?.table_code ?? 'this table'}?
+          {vacateTarget?.active_order_number
+            ? `Order ${vacateTarget.active_order_number} is linked to ${vacateTarget.table_code}. If unpaid items remain, settle or cancel the order before vacating.`
+            : `Are you sure you want to vacate ${vacateTarget?.table_code ?? 'this table'}?`}
         </Text>
       </FormDialog>
 
@@ -872,7 +886,7 @@ export function TablesWorkspace({
           />
         )}
       </FormDialog>
-    </LayoutContent>
+    </>
   );
 }
 export { PosCartWorkspace } from '@/pages/PosCartWorkspace';
@@ -933,28 +947,6 @@ export function KdsWorkspace({
     }
   }, [kots, nowMs, overdueMin]);
 
-  useDashboardToolbar({
-    label: 'Kitchen Order Tickets',
-    title: 'Kitchen Order Tickets',
-    endContent: (
-      <TextInput
-        label="Search KOTs"
-        isLabelHidden
-        placeholder="Search KOT #, Table, Dish..."
-        value={searchQuery}
-        onChange={(v) => {
-          setSearchQuery(v);
-          setPage(1);
-        }}
-        startIcon={Search}
-        hasClear
-        size="sm"
-        width={240}
-        autoComplete="off"
-      />
-    ),
-  });
-
   const bumpMutation = useMutation({
     mutationFn: (kotId: string) => rasavaApi.bumpKot(serverUrl, session.token, kotId),
     onSuccess: () => invalidateFloorAndOrders(queryClient),
@@ -1008,6 +1000,28 @@ export function KdsWorkspace({
   return (
     <Layout
       height="fill"
+      header={
+        <WorkspaceHeader
+          title="Kitchen Order Tickets"
+          endContent={
+            <TextInput
+              label="Search KOTs"
+              isLabelHidden
+              placeholder="Search KOT #, Table, Dish..."
+              value={searchQuery}
+              onChange={(v) => {
+                setSearchQuery(v);
+                setPage(1);
+              }}
+              startIcon={Search}
+              hasClear
+              size="sm"
+              width={240}
+              autoComplete="off"
+            />
+          }
+        />
+      }
       content={
         <LayoutContent padding={4} isScrollable>
           <VStack gap={4} width="100%">

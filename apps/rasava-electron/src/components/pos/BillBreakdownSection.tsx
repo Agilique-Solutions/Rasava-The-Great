@@ -3,6 +3,7 @@ import { Button } from '@astryxdesign/core/Button';
 import { Icon } from '@astryxdesign/core/Icon';
 import { IconButton } from '@astryxdesign/core/IconButton';
 import { HStack, VStack } from '@astryxdesign/core/Layout';
+import { Link } from '@astryxdesign/core/Link';
 import { Popover } from '@astryxdesign/core/Popover';
 import { Text } from '@astryxdesign/core/Text';
 import { ChevronDown, ChevronUp, X } from 'lucide-react';
@@ -46,6 +47,7 @@ export interface BillBreakdownSectionProps {
   discountMinor: number;
   chargesMinor: number;
   taxMinor: number;
+  roundOffMinor?: number;
   taxBreakdown: TaxComponentAmount[];
   appliedCharges: AppliedChargeView[];
   selectedChargeIds: string[];
@@ -62,6 +64,7 @@ export function BillBreakdownSection({
   discountMinor,
   chargesMinor,
   taxMinor,
+  roundOffMinor = 0,
   taxBreakdown,
   appliedCharges,
   selectedChargeIds,
@@ -138,18 +141,10 @@ export function BillBreakdownSection({
           paddingBlock={2}
           style={{ borderBottom: '1px solid var(--color-border)' }}
         >
-          {subtotalMinor > 0 && (
-            <BreakdownRow
-              label="Fired Subtotal"
-              value={formatMinor(subtotalMinor, sym, dec)}
-            />
-          )}
-          {stagedSubtotalMinor > 0 && (
-            <BreakdownRow
-              label="New Cart Items"
-              value={formatMinor(stagedSubtotalMinor, sym, dec)}
-            />
-          )}
+          <BreakdownRow
+            label="Subtotal"
+            value={formatMinor(subtotalMinor + stagedSubtotalMinor, sym, dec)}
+          />
           {discountMinor > 0 && (
             <BreakdownRow
               label="Order Discount"
@@ -185,15 +180,16 @@ export function BillBreakdownSection({
                   <BreakdownRow
                     key={ch.id}
                     label={`${ch.name}${
-                      ch.calc_mode === 'PERCENT_BPS'
+                      ch.calc_mode === 'PERCENT_SUBTOTAL'
                         ? ` (${(ch.value_minor_or_bps / 100).toFixed(2)}%)`
                         : ''
                     }`}
                     value={
-                      ch.calc_mode === 'PERCENT_BPS'
+                      ch.calc_mode === 'PERCENT_SUBTOTAL'
                         ? formatMinor(
                             Math.round(
-                              ((subtotalMinor + stagedSubtotalMinor) * ch.value_minor_or_bps) /
+                              (Math.max(0, subtotalMinor + stagedSubtotalMinor - discountMinor) *
+                                ch.value_minor_or_bps) /
                                 10000
                             ),
                             sym,
@@ -238,7 +234,7 @@ export function BillBreakdownSection({
                         {availableCharges.map((ct) => {
                           const isAdded = selectedChargeIds.includes(ct.id);
                           const valLabel =
-                            ct.calc_mode === 'PERCENT_BPS'
+                            ct.calc_mode === 'PERCENT_SUBTOTAL'
                               ? `${(ct.value_minor_or_bps / 100).toFixed(2)}%`
                               : formatMinor(ct.value_minor_or_bps, sym, dec);
                           return (
@@ -261,7 +257,9 @@ export function BillBreakdownSection({
                   </VStack>
                 }
               >
-                <Button label="+ Add Charge" variant="ghost" size="sm" />
+                <Link type="supporting" size="xsm" color="primary" hasUnderline>
+                  + Add Charge
+                </Link>
               </Popover>
             </HStack>
           )}
@@ -273,6 +271,17 @@ export function BillBreakdownSection({
               value={formatMinor(tl.amount_minor, sym, dec)}
             />
           ))}
+
+          {roundOffMinor !== 0 && (
+            <BreakdownRow
+              label="Round Off"
+              value={`${roundOffMinor > 0 ? '+' : '-'}${formatMinor(
+                Math.abs(roundOffMinor),
+                sym,
+                dec
+              )}`}
+            />
+          )}
         </VStack>
       )}
     </VStack>

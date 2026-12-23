@@ -85,6 +85,7 @@ impl LocalDb {
 
         let init_conn = Connection::open(&db_path)?;
         init_conn.execute_batch(INIT_SQL)?;
+        ensure_schema_upgrades(&init_conn)?;
         drop(init_conn);
 
         let (writer_tx, writer_rx) = std_mpsc::channel::<WriteTask>();
@@ -549,4 +550,75 @@ pub fn load_staff_with_roles(conn: &Connection) -> DbResult<Vec<StaffWithRole>> 
         .query_map([], map_staff_row)?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> DbResult<bool> {
+    let sql = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn ensure_schema_upgrades(conn: &Connection) -> DbResult<()> {
+    if !table_has_column(conn, "order_items", "invoiced_discount_minor")? {
+        conn.execute(
+            "ALTER TABLE order_items ADD COLUMN invoiced_discount_minor INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !table_has_column(conn, "invoices", "split_group_id")? {
+        conn.execute("ALTER TABLE invoices ADD COLUMN split_group_id TEXT", [])?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_invoices_split_group ON invoices(split_group_id)",
+            [],
+        )?;
+    }
+    if !table_has_column(conn, "invoices", "bill_discount_minor")? {
+        conn.execute(
+            "ALTER TABLE invoices ADD COLUMN bill_discount_minor INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !table_has_column(conn, "payments", "tendered_minor")? {
+        conn.execute(
+            "ALTER TABLE payments ADD COLUMN tendered_minor INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !table_has_column(conn, "invoice_lines", "line_kind")? {
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             BEGIN;
+             ALTER TABLE invoice_lines RENAME TO invoice_lines_old;
+             CREATE TABLE invoice_lines (
+                 id                  TEXT PRIMARY KEY,
+                 invoice_id          TEXT NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+                 line_kind           TEXT NOT NULL DEFAULT 'ITEM' CHECK (line_kind IN ('ITEM', 'CHARGE')),
+                 order_item_id       TEXT REFERENCES order_items(id),
+                 charge_id           TEXT,
+                 item_name_snap      TEXT NOT NULL,
+                 tax_code_snap       TEXT NOT NULL,
+                 tax_regime          TEXT NOT NULL,
+                 qty_thousandths     INTEGER NOT NULL,
+                 taxable_minor       INTEGER NOT NULL,
+                 tax_total_minor     INTEGER NOT NULL DEFAULT 0,
+                 line_total_minor    INTEGER NOT NULL DEFAULT 0,
+                 tax_components_json TEXT NOT NULL DEFAULT '[]'
+             );
+             INSERT INTO invoice_lines (id, invoice_id, line_kind, order_item_id, charge_id, item_name_snap, tax_code_snap, tax_regime, qty_thousandths, taxable_minor, tax_total_minor, line_total_minor, tax_components_json)
+             SELECT id, invoice_id, 'ITEM', order_item_id, NULL, item_name_snap, tax_code_snap, tax_regime, qty_thousandths, taxable_minor, tax_total_minor, taxable_minor + tax_total_minor, tax_components_json
+             FROM invoice_lines_old;
+             DROP TABLE invoice_lines_old;
+             CREATE INDEX IF NOT EXISTS idx_invoice_lines_inv ON invoice_lines(invoice_id);
+             COMMIT;
+             PRAGMA foreign_keys = ON;",
+        )?;
+    }
+    Ok(())
 }

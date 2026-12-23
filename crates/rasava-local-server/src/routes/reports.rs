@@ -53,47 +53,73 @@ pub async fn sales_summary(
             let today = compute_business_date(&outlet, utc_now);
             let (from_date, to_date) = resolve_range(&query, &today);
 
+            // Include issued/settled invoices and any cancelled original invoice that has a corresponding
+            // CREDIT_NOTE (the CREDIT_NOTE row itself carries negated amounts on its own business_date).
+            // Unpaid invoices cancelled via /cancel have no CREDIT_NOTE and are excluded completely.
+            let inv_scope_sql = "
+                i.business_date BETWEEN ?1 AND ?2
+                AND (
+                    i.doc_type = 'CREDIT_NOTE'
+                    OR i.status != 'CANCELLED'
+                    OR EXISTS (
+                        SELECT 1 FROM invoices cn
+                        WHERE cn.original_invoice_id = i.id AND cn.doc_type = 'CREDIT_NOTE'
+                    )
+                )
+            ";
+
             let orders_count: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM orders
-                 WHERE business_date BETWEEN ?1 AND ?2 AND status != 'CANCELLED'",
-                rusqlite::params![from_date, to_date],
-                |r| r.get(0),
-            )?;
-            let discounts_minor: i64 = conn.query_row(
-                "SELECT COALESCE(SUM(discount_minor), 0) FROM orders
-                 WHERE business_date BETWEEN ?1 AND ?2 AND status != 'CANCELLED'",
+                &format!(
+                    "SELECT COUNT(DISTINCT i.order_id) FROM invoices i WHERE i.doc_type != 'CREDIT_NOTE' AND {inv_scope_sql}"
+                ),
                 rusqlite::params![from_date, to_date],
                 |r| r.get(0),
             )?;
 
-            let (invoices_count, credit_notes_count, gross_sales_minor, tax_total_minor, net_sales_minor, refunds_minor): (
-                i64,
-                i64,
-                i64,
-                i64,
-                i64,
-                i64,
-            ) = conn.query_row(
-                "SELECT
-                    COALESCE(SUM(CASE WHEN doc_type != 'CREDIT_NOTE' AND status != 'CANCELLED' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN doc_type = 'CREDIT_NOTE' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN doc_type != 'CREDIT_NOTE' AND status != 'CANCELLED' THEN total_minor ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN doc_type != 'CREDIT_NOTE' AND status != 'CANCELLED' THEN tax_total_minor ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN doc_type != 'CREDIT_NOTE' AND status != 'CANCELLED' THEN taxable_minor ELSE 0 END), 0),
-                    COALESCE(SUM(refunded_minor), 0)
-                 FROM invoices
-                 WHERE business_date BETWEEN ?1 AND ?2",
+            let (
+                invoices_count,
+                credit_notes_count,
+                gross_sales_minor,
+                discounts_minor,
+                tax_total_minor,
+                net_sales_minor,
+                refunds_minor,
+            ): (i64, i64, i64, i64, i64, i64, i64) = conn.query_row(
+                &format!(
+                    "SELECT
+                        COALESCE(SUM(CASE WHEN i.doc_type != 'CREDIT_NOTE' THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN i.doc_type = 'CREDIT_NOTE' THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(i.total_minor), 0),
+                        COALESCE(SUM(i.bill_discount_minor), 0),
+                        COALESCE(SUM(i.tax_total_minor), 0),
+                        COALESCE(SUM(i.taxable_minor), 0),
+                        COALESCE(SUM(CASE WHEN i.doc_type != 'CREDIT_NOTE' AND i.status != 'CANCELLED' THEN i.refunded_minor ELSE 0 END), 0)
+                     FROM invoices i
+                     WHERE {inv_scope_sql}"
+                ),
                 rusqlite::params![from_date, to_date],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
             )?;
 
-            let mut ch_stmt = conn.prepare(
-                "SELECT o.channel, COUNT(DISTINCT o.id), COALESCE(SUM(i.total_minor), 0)
-                 FROM orders o
-                 LEFT JOIN invoices i ON i.order_id = o.id AND i.doc_type != 'CREDIT_NOTE' AND i.status != 'CANCELLED'
-                 WHERE o.business_date BETWEEN ?1 AND ?2 AND o.status != 'CANCELLED'
-                 GROUP BY o.channel ORDER BY o.channel ASC",
-            )?;
+            let mut ch_stmt = conn.prepare(&format!(
+                "SELECT o.channel,
+                        COUNT(DISTINCT CASE WHEN i.doc_type != 'CREDIT_NOTE' THEN o.id END),
+                        COALESCE(SUM(i.total_minor), 0)
+                 FROM invoices i
+                 JOIN orders o ON o.id = i.order_id
+                 WHERE {inv_scope_sql}
+                 GROUP BY o.channel ORDER BY o.channel ASC"
+            ))?;
             let by_channel = ch_stmt
                 .query_map(rusqlite::params![from_date, to_date], |r| {
                     Ok(ChannelSalesRow {
@@ -105,10 +131,19 @@ pub async fn sales_summary(
                 .collect::<Result<Vec<_>, _>>()?;
 
             let mut pay_stmt = conn.prepare(
-                "SELECT tender_type, COUNT(*), COALESCE(SUM(amount_minor), 0), COALESCE(SUM(tip_minor), 0)
-                 FROM payments
-                 WHERE business_date BETWEEN ?1 AND ?2 AND payment_kind = 'PAYMENT' AND status = 'CAPTURED'
-                 GROUP BY tender_type ORDER BY tender_type ASC",
+                "SELECT p.tender_type,
+                        COUNT(CASE WHEN p.payment_kind = 'PAYMENT' AND p.status = 'CAPTURED' THEN 1 END),
+                        COALESCE(SUM(CASE WHEN p.payment_kind = 'PAYMENT' AND p.status = 'CAPTURED' THEN p.amount_minor ELSE -p.amount_minor END), 0),
+                        COALESCE(SUM(CASE WHEN p.payment_kind = 'PAYMENT' AND p.status = 'CAPTURED' THEN p.tip_minor ELSE 0 END), 0)
+                 FROM payments p
+                 JOIN invoices i ON i.id = p.invoice_id
+                 WHERE p.business_date BETWEEN ?1 AND ?2
+                   AND (
+                       (p.payment_kind = 'PAYMENT' AND p.status = 'CAPTURED' AND i.status != 'CANCELLED')
+                       OR (p.payment_kind = 'REFUND' AND i.status != 'CANCELLED')
+                   )
+                 GROUP BY p.tender_type
+                 ORDER BY p.tender_type ASC",
             )?;
             let by_tender = pay_stmt
                 .query_map(rusqlite::params![from_date, to_date], |r| {
@@ -165,9 +200,17 @@ pub async fn item_sales_summary(
                  JOIN invoices i ON i.id = il.invoice_id
                  JOIN order_items oi ON oi.id = il.order_item_id
                  WHERE i.business_date BETWEEN ?1 AND ?2
-                   AND i.doc_type != 'CREDIT_NOTE'
-                   AND i.status != 'CANCELLED'
+                   AND il.line_kind = 'ITEM'
+                   AND (
+                       i.doc_type = 'CREDIT_NOTE'
+                       OR i.status != 'CANCELLED'
+                       OR EXISTS (
+                           SELECT 1 FROM invoices cn
+                           WHERE cn.original_invoice_id = i.id AND cn.doc_type = 'CREDIT_NOTE'
+                       )
+                   )
                  GROUP BY oi.menu_item_id, il.item_name_snap
+                 HAVING qty_th != 0 OR gross_minor != 0
                  ORDER BY gross_minor DESC, il.item_name_snap ASC",
             )?;
             let rows = stmt
@@ -211,28 +254,39 @@ pub async fn tax_summary(
             let today = compute_business_date(&outlet, utc_now);
             let (from_date, to_date) = resolve_range(&query, &today);
 
+            let inv_scope_sql = "
+                i.business_date BETWEEN ?1 AND ?2
+                AND (
+                    i.doc_type = 'CREDIT_NOTE'
+                    OR i.status != 'CANCELLED'
+                    OR EXISTS (
+                        SELECT 1 FROM invoices cn
+                        WHERE cn.original_invoice_id = i.id AND cn.doc_type = 'CREDIT_NOTE'
+                    )
+                )
+            ";
+
             let (total_taxable_minor, total_tax_minor): (i64, i64) = conn.query_row(
-                "SELECT COALESCE(SUM(taxable_minor), 0), COALESCE(SUM(tax_total_minor), 0)
-                 FROM invoices
-                 WHERE business_date BETWEEN ?1 AND ?2
-                   AND doc_type != 'CREDIT_NOTE'
-                   AND status != 'CANCELLED'",
+                &format!(
+                    "SELECT COALESCE(SUM(i.taxable_minor), 0), COALESCE(SUM(i.tax_total_minor), 0)
+                     FROM invoices i
+                     WHERE {inv_scope_sql}"
+                ),
                 rusqlite::params![from_date, to_date],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
 
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "SELECT itc.code, itc.name, itc.rate_bps,
                         COALESCE(SUM(itc.taxable_minor), 0),
                         COALESCE(SUM(itc.tax_amount_minor), 0)
                  FROM invoice_tax_components itc
                  JOIN invoices i ON i.id = itc.invoice_id
-                 WHERE i.business_date BETWEEN ?1 AND ?2
-                   AND i.doc_type != 'CREDIT_NOTE'
-                   AND i.status != 'CANCELLED'
+                 WHERE {inv_scope_sql}
                  GROUP BY itc.code, itc.name, itc.rate_bps
-                 ORDER BY itc.code ASC, itc.rate_bps ASC",
-            )?;
+                 HAVING COALESCE(SUM(itc.taxable_minor), 0) != 0 OR COALESCE(SUM(itc.tax_amount_minor), 0) != 0
+                 ORDER BY itc.code ASC, itc.rate_bps ASC"
+            ))?;
             let rows = stmt
                 .query_map(rusqlite::params![from_date, to_date], |r| {
                     Ok(TaxSummaryRow {
@@ -274,6 +328,36 @@ pub async fn audit_report(
             let today = compute_business_date(&outlet, utc_now);
             let (from_date, to_date) = resolve_range(&query, &today);
 
+            let (
+                voided_items_count,
+                comp_items_count,
+                cancelled_orders_count,
+                credit_notes_count,
+                refunds_count,
+                total_audit_amount_minor,
+            ): (i64, i64, i64, i64, i64, i64) = conn.query_row(
+                "SELECT
+                    COALESCE(SUM(CASE WHEN kind = 'VOID_ITEM' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN kind = 'COMP_ITEM' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN kind = 'CANCEL_ORDER' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN kind = 'CREDIT_NOTE' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN kind = 'REFUND' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN kind NOT IN ('REPRINT', 'REOPEN_TABLE') THEN amount_minor ELSE 0 END), 0)
+                 FROM audit_logs
+                 WHERE business_date BETWEEN ?1 AND ?2",
+                rusqlite::params![from_date, to_date],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )?;
+
             let mut stmt = conn.prepare(
                 "SELECT kind, reference, actor_name, approver_name, amount_minor, reason, occurred_at
                  FROM audit_logs
@@ -293,15 +377,6 @@ pub async fn audit_report(
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
-
-            let voided_items_count = events.iter().filter(|e| e.kind == "VOID_ITEM").count() as i64;
-            let comp_items_count = events.iter().filter(|e| e.kind == "COMP_ITEM").count() as i64;
-            let cancelled_orders_count =
-                events.iter().filter(|e| e.kind == "CANCEL_ORDER").count() as i64;
-            let credit_notes_count =
-                events.iter().filter(|e| e.kind == "CREDIT_NOTE").count() as i64;
-            let refunds_count = events.iter().filter(|e| e.kind == "REFUND").count() as i64;
-            let total_audit_amount_minor = events.iter().map(|e| e.amount_minor).sum();
 
             Ok(AuditReport {
                 from_date,

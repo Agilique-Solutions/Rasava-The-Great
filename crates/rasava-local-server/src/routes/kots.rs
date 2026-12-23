@@ -15,6 +15,14 @@ pub fn fetch_kots_for_query(
     order_filter: Option<&str>,
     active_only: bool,
 ) -> Result<Vec<KdsTicketView>, DbError> {
+    fetch_kots_filtered(conn, order_filter, if active_only { Some("ACTIVE") } else { None })
+}
+
+fn fetch_kots_filtered(
+    conn: &Connection,
+    order_filter: Option<&str>,
+    status_filter: Option<&str>,
+) -> Result<Vec<KdsTicketView>, DbError> {
     let mut sql = String::from(
         "SELECT k.id, k.order_id, o.order_number, t.table_code, k.kot_number,
                 k.station, k.kot_type, k.kds_status, k.fired_at
@@ -25,8 +33,14 @@ pub fn fetch_kots_for_query(
     );
     if order_filter.is_some() {
         sql.push_str(" AND k.order_id = ?1");
-    } else if active_only {
-        sql.push_str(" AND k.kds_status IN ('PENDING', 'READY')");
+    } else {
+        match status_filter {
+            Some("ACTIVE") => sql.push_str(" AND k.kds_status IN ('PENDING', 'READY')"),
+            Some("PENDING") => sql.push_str(" AND k.kds_status = 'PENDING'"),
+            Some("READY") => sql.push_str(" AND k.kds_status = 'READY'"),
+            Some("SERVED") => sql.push_str(" AND k.kds_status = 'SERVED'"),
+            _ => {}
+        }
     }
     sql.push_str(" ORDER BY k.fired_at ASC");
 
@@ -124,16 +138,25 @@ pub async fn list_kots(
     Query(query): Query<ListKotsQuery>,
 ) -> Result<Json<Vec<KdsTicketView>>, DbError> {
     let secret = state.jwt_secret.clone();
-    let active_only = !matches!(
-        query.status.as_deref().map(str::to_ascii_uppercase).as_deref(),
-        Some("ALL") | Some("SERVED")
-    );
+    let status_mode = match query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_ascii_uppercase)
+        .as_deref()
+    {
+        Some("ALL") => None,
+        Some("PENDING") => Some("PENDING"),
+        Some("READY") => Some("READY"),
+        Some("SERVED") => Some("SERVED"),
+        _ => Some("ACTIVE"),
+    };
     let list = state
         .db
         .read(move |conn| {
             let session = load_auth_session(conn, &headers, &secret)?;
             session.require(Permission::KdsManage)?;
-            fetch_kots_for_query(conn, None, active_only)
+            fetch_kots_filtered(conn, None, status_mode)
         })
         .await?;
     Ok(Json(list))
@@ -154,13 +177,21 @@ pub async fn bump_kot(
             session.require(Permission::KdsManage)?;
             let tx = conn.transaction()?;
 
-            let (current, order_id): (String, String) = tx
+            let (current, order_id, order_status): (String, String, String) = tx
                 .query_row(
-                    "SELECT kds_status, order_id FROM kots WHERE id = ?1",
+                    "SELECT k.kds_status, k.order_id, o.status
+                     FROM kots k
+                     JOIN orders o ON o.id = k.order_id
+                     WHERE k.id = ?1",
                     rusqlite::params![kot_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .map_err(|_| DbError::NotFound("kot not found".into()))?;
+            if matches!(order_status.as_str(), "CLOSED" | "CANCELLED") {
+                return Err(DbError::BadRequest(format!(
+                    "cannot revert KOT on {order_status} order"
+                )));
+            }
 
             let next = match current.as_str() {
                 "PENDING" => "READY",
@@ -217,13 +248,21 @@ pub async fn revert_kot(
             session.require(Permission::KdsManage)?;
             let tx = conn.transaction()?;
 
-            let (current, order_id): (String, String) = tx
+            let (current, order_id, order_status): (String, String, String) = tx
                 .query_row(
-                    "SELECT kds_status, order_id FROM kots WHERE id = ?1",
+                    "SELECT k.kds_status, k.order_id, o.status
+                     FROM kots k
+                     JOIN orders o ON o.id = k.order_id
+                     WHERE k.id = ?1",
                     rusqlite::params![kot_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .map_err(|_| DbError::NotFound("kot not found".into()))?;
+            if matches!(order_status.as_str(), "CLOSED" | "CANCELLED") {
+                return Err(DbError::BadRequest(format!(
+                    "cannot revert KOT on {order_status} order"
+                )));
+            }
 
             let prev = match current.as_str() {
                 "SERVED" => "READY",

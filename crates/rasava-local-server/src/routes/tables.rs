@@ -6,15 +6,17 @@ use axum::Json;
 use rasava_core::dto::{
     EditTablePartyRequest, FloorSectionDto, MergeTablesRequest, OutletSettingsDto,
     ReopenTableRequest, SeatTableRequest, TableSummary, TransferTableRequest,
-    UpsertFloorSectionRequest,
+    UpsertFloorSectionRequest, VacateTableRequest,
 };
 use rasava_core::new_uuid_v7;
 use rasava_core::permissions::Permission;
+use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::auth::{authorize_with_optional_pin, load_auth_session};
 use crate::db::{load_outlet_settings, DbError, StaffWithRole};
+use crate::routes::orders::refresh_table_status_tx;
 use crate::routes::{compute_business_date, next_counter, record_audit_log, AppState};
 
 #[derive(Debug, Deserialize)]
@@ -40,11 +42,11 @@ pub fn seat_table_order_tx(
     business_date: &str,
     now_iso: &str,
 ) -> Result<(String, String), DbError> {
-    let (table_status, cur_version): (String, i64) = tx
+    let (table_status, cur_version, merged_into): (String, i64, Option<String>) = tx
         .query_row(
-            "SELECT status, version FROM dining_tables WHERE id = ?1",
+            "SELECT status, version, merged_into_id FROM dining_tables WHERE id = ?1",
             rusqlite::params![table_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .map_err(|_| DbError::NotFound("table not found".into()))?;
     if let Some(exp) = expected_version
@@ -53,6 +55,11 @@ pub fn seat_table_order_tx(
         return Err(DbError::Conflict(format!(
             "table version mismatch: expected {exp}, found {cur_version}"
         )));
+    }
+    if merged_into.is_some() {
+        return Err(DbError::BadRequest(
+            "cannot seat a merged child table; seat primary table instead".into(),
+        ));
     }
     if table_status != "VACANT" {
         return Err(DbError::BadRequest("table is already occupied".into()));
@@ -225,7 +232,7 @@ pub async fn list_tables(
                         t.merged_into_id, o.id, o.order_number, o.pax, o.guest_name, o.guest_phone,
                         o.captain_name, o.opened_at,
                         COALESCE((
-                          SELECT SUM(CASE WHEN oi.is_complimentary = 1 THEN 0 ELSE (oi.unit_price_minor * oi.qty_thousandths) / 1000 END)
+                          SELECT SUM(CASE WHEN oi.is_complimentary = 1 THEN 0 ELSE MAX(0, ((oi.unit_price_minor * oi.qty_thousandths + 500) / 1000) - oi.discount_minor) END)
                           FROM order_items oi
                           WHERE oi.order_id = o.id AND oi.kot_status != 'VOID_AFTER_KOT'
                         ), 0) AS running_total_minor
@@ -467,18 +474,28 @@ pub async fn transfer_table(
             session.require(Permission::PosOrder)?;
             let tx = conn.transaction()?;
 
-            let (order_id, source_status, src_version): (String, String, i64) = tx
+            let (order_id, source_status, src_version, src_merged): (
+                String,
+                String,
+                i64,
+                Option<String>,
+            ) = tx
                 .query_row(
-                    "SELECT o.id, t.status, t.version
+                    "SELECT o.id, t.status, t.version, t.merged_into_id
                      FROM orders o
                      JOIN dining_tables t ON t.id = o.table_id
                      WHERE o.table_id = ?1 AND o.status NOT IN ('CLOSED', 'CANCELLED')
                      LIMIT 1",
                     rusqlite::params![from_str],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .map_err(|_| DbError::NotFound("no active order on source table".into()))?;
 
+            if src_merged.is_some() {
+                return Err(DbError::BadRequest(
+                    "cannot transfer from a merged child table".into(),
+                ));
+            }
             if let Some(exp) = req.expected_version
                 && src_version != exp
             {
@@ -487,13 +504,18 @@ pub async fn transfer_table(
                 )));
             }
 
-            let target_status: String = tx
+            let (target_status, target_merged): (String, Option<String>) = tx
                 .query_row(
-                    "SELECT status FROM dining_tables WHERE id = ?1",
+                    "SELECT status, merged_into_id FROM dining_tables WHERE id = ?1",
                     rusqlite::params![to_str],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .map_err(|_| DbError::NotFound("target table not found".into()))?;
+            if target_merged.is_some() {
+                return Err(DbError::BadRequest(
+                    "cannot transfer onto a merged child table".into(),
+                ));
+            }
             if target_status != "VACANT" {
                 return Err(DbError::BadRequest("target table is not vacant".into()));
             }
@@ -545,11 +567,11 @@ pub async fn merge_tables(
             session.require(Permission::PosOrder)?;
             let tx = conn.transaction()?;
 
-            let (primary_status, cur_version): (String, i64) = tx
+            let (primary_status, cur_version, primary_merged): (String, i64, Option<String>) = tx
                 .query_row(
-                    "SELECT status, version FROM dining_tables WHERE id = ?1",
+                    "SELECT status, version, merged_into_id FROM dining_tables WHERE id = ?1",
                     rusqlite::params![primary_str],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .map_err(|_| DbError::NotFound("primary table not found".into()))?;
             if let Some(exp) = req.expected_version
@@ -558,6 +580,11 @@ pub async fn merge_tables(
                 return Err(DbError::Conflict(format!(
                     "table version mismatch: expected {exp}, found {cur_version}"
                 )));
+            }
+            if primary_merged.is_some() {
+                return Err(DbError::BadRequest(
+                    "merged child table cannot act as merge primary".into(),
+                ));
             }
             if primary_status == "VACANT" {
                 return Err(DbError::BadRequest("primary table must be occupied before merging".into()));
@@ -568,16 +595,16 @@ pub async fn merge_tables(
                 if sec_str == primary_str {
                     continue;
                 }
-                let sec_status: String = tx
+                let (sec_status, sec_merged): (String, Option<String>) = tx
                     .query_row(
-                        "SELECT status FROM dining_tables WHERE id = ?1",
+                        "SELECT status, merged_into_id FROM dining_tables WHERE id = ?1",
                         rusqlite::params![sec_str],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .map_err(|_| DbError::NotFound("secondary table not found".into()))?;
-                if sec_status != "VACANT" {
+                if sec_status != "VACANT" || sec_merged.is_some() {
                     return Err(DbError::BadRequest(
-                        "only vacant tables can be merged into an active table".into(),
+                        "only unmerged vacant tables can be merged into an active table".into(),
                     ));
                 }
                 tx.execute(
@@ -611,6 +638,18 @@ pub async fn unmerge_table(
         .write(move |conn| {
             let session = load_auth_session(conn, &headers, &secret)?;
             session.require(Permission::PosOrder)?;
+            let merged_into: Option<String> = conn
+                .query_row(
+                    "SELECT merged_into_id FROM dining_tables WHERE id = ?1",
+                    rusqlite::params![id_str],
+                    |r| r.get(0),
+                )
+                .map_err(|_| DbError::NotFound("table not found".into()))?;
+            if merged_into.is_none() {
+                return Err(DbError::BadRequest(
+                    "table is not merged into another table".into(),
+                ));
+            }
             conn.execute(
                 "UPDATE dining_tables SET status = 'VACANT', merged_into_id = NULL, version = version + 1, updated_at = ?2 WHERE id = ?1",
                 rusqlite::params![id_str, now],
@@ -636,6 +675,18 @@ pub async fn mark_served(
             let session = load_auth_session(conn, &headers, &secret)?;
             session.require(Permission::PosOrder)?;
             let tx = conn.transaction()?;
+            let (status, merged_into): (String, Option<String>) = tx
+                .query_row(
+                    "SELECT status, merged_into_id FROM dining_tables WHERE id = ?1",
+                    rusqlite::params![id_str],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(|_| DbError::NotFound("table not found".into()))?;
+            if merged_into.is_some() || !matches!(status.as_str(), "OCCUPIED" | "IN_KITCHEN") {
+                return Err(DbError::BadRequest(
+                    "table must be occupied or in kitchen to mark served".into(),
+                ));
+            }
             tx.execute(
                 "UPDATE dining_tables SET status = 'SERVED', version = version + 1, updated_at = ?2 WHERE id = ?1",
                 rusqlite::params![id_str, now],
@@ -663,7 +714,7 @@ pub async fn reopen_table(
     let utc_now = state.adjusted_utc_now();
     let now_iso = utc_now.to_rfc3339();
     let id_str = id.to_string();
-    state
+    let next_status = state
         .db
         .write(move |conn| {
             let session = load_auth_session(conn, &headers, &secret)?;
@@ -676,28 +727,47 @@ pub async fn reopen_table(
             let outlet = load_outlet_settings(conn)?;
             let bdate = compute_business_date(&outlet, utc_now);
             let tx = conn.transaction()?;
-            if let Some(exp) = req.expected_version {
-                let cur: i64 = tx
-                    .query_row(
-                        "SELECT version FROM dining_tables WHERE id = ?1",
-                        rusqlite::params![id_str],
-                        |r| r.get(0),
-                    )
-                    .map_err(|_| DbError::NotFound("table not found".into()))?;
-                if cur != exp {
-                    return Err(DbError::Conflict(format!(
-                        "table version mismatch: expected {exp}, found {cur}"
-                    )));
-                }
+
+            let (tbl_status, cur_ver, merged_into): (String, i64, Option<String>) = tx
+                .query_row(
+                    "SELECT status, version, merged_into_id FROM dining_tables WHERE id = ?1",
+                    rusqlite::params![id_str],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .map_err(|_| DbError::NotFound("table not found".into()))?;
+            if let Some(exp) = req.expected_version
+                && cur_ver != exp
+            {
+                return Err(DbError::Conflict(format!(
+                    "table version mismatch: expected {exp}, found {cur_ver}"
+                )));
             }
-            tx.execute(
-                "UPDATE dining_tables SET status = 'IN_KITCHEN', version = version + 1, updated_at = ?2 WHERE id = ?1",
-                rusqlite::params![id_str, now_iso],
-            )?;
-            tx.execute(
+            if merged_into.is_some() {
+                return Err(DbError::BadRequest(
+                    "cannot reopen a merged child table".into(),
+                ));
+            }
+            if tbl_status == "VACANT" {
+                return Err(DbError::BadRequest(
+                    "cannot reopen a vacant table".into(),
+                ));
+            }
+
+            let billed_updated = tx.execute(
                 "UPDATE orders SET status = 'OPEN', version = version + 1
                  WHERE table_id = ?1 AND status = 'BILLED'",
                 rusqlite::params![id_str],
+            )?;
+            if billed_updated == 0 && tbl_status != "BILLED" {
+                return Err(DbError::BadRequest(
+                    "table does not have a billed order to reopen".into(),
+                ));
+            }
+            refresh_table_status_tx(&tx, &id_str, &now_iso)?;
+            let resumed_status: String = tx.query_row(
+                "SELECT status FROM dining_tables WHERE id = ?1",
+                rusqlite::params![id_str],
+                |r| r.get(0),
             )?;
             let approver_tuple = (approver.id != session.staff.id)
                 .then_some((approver.id.to_string(), approver.name.clone()));
@@ -714,7 +784,7 @@ pub async fn reopen_table(
                 &now_iso,
             )?;
             tx.commit()?;
-            Ok(())
+            Ok(resumed_status)
         })
         .await?;
     state.emit_topics(
@@ -724,14 +794,20 @@ pub async fn reopen_table(
         Some(id),
         serde_json::json!({}),
     );
-    Ok(Json(serde_json::json!({ "status": "IN_KITCHEN" })))
+    Ok(Json(serde_json::json!({ "status": next_status })))
 }
 
 pub async fn vacate_table(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
+    body: axum::body::Bytes,
 ) -> Result<Json<serde_json::Value>, DbError> {
+    let req: VacateTableRequest = if body.is_empty() {
+        VacateTableRequest::default()
+    } else {
+        serde_json::from_slice(&body).unwrap_or_default()
+    };
     let secret = state.jwt_secret.clone();
     let now = state.adjusted_utc_now().to_rfc3339();
     let id_str = id.to_string();
@@ -741,6 +817,22 @@ pub async fn vacate_table(
             let session = load_auth_session(conn, &headers, &secret)?;
             session.require(Permission::PosOrder)?;
             let tx = conn.transaction()?;
+
+            if let Some(exp) = req.expected_version {
+                let cur_ver: i64 = tx
+                    .query_row(
+                        "SELECT version FROM dining_tables WHERE id = ?1",
+                        rusqlite::params![id_str],
+                        |r| r.get(0),
+                    )
+                    .map_err(|_| DbError::NotFound("table not found".into()))?;
+                if cur_ver != exp {
+                    return Err(DbError::Conflict(format!(
+                        "table version mismatch: expected {exp}, found {cur_ver}"
+                    )));
+                }
+            }
+
             let has_unpaid_items: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM order_items oi
                  JOIN orders o ON o.id = oi.order_id
@@ -766,15 +858,42 @@ pub async fn vacate_table(
             )?;
             if has_unpaid_invoices > 0 {
                 return Err(DbError::BadRequest(
-                    "table has unpaid bills; settle payment or issue credit note before vacating"
+                    "table has unpaid bills; settle payment or cancel/credit-note bills before vacating"
                         .into(),
                 ));
             }
-            tx.execute(
-                "UPDATE orders SET status = 'CLOSED', closed_at = ?2, version = version + 1
-                 WHERE table_id = ?1 AND status NOT IN ('CLOSED', 'CANCELLED')",
-                rusqlite::params![id_str, now],
-            )?;
+
+            let active_order_id: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM orders WHERE table_id = ?1 AND status NOT IN ('CLOSED', 'CANCELLED') LIMIT 1",
+                    rusqlite::params![id_str],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(oid) = active_order_id {
+                let active_items: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM order_items WHERE order_id = ?1 AND kot_status != 'VOID_AFTER_KOT'",
+                    rusqlite::params![oid],
+                    |r| r.get(0),
+                )?;
+                let active_invs: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM invoices WHERE order_id = ?1 AND doc_type != 'CREDIT_NOTE' AND status != 'CANCELLED'",
+                    rusqlite::params![oid],
+                    |r| r.get(0),
+                )?;
+                if active_items == 0 && active_invs == 0 {
+                    tx.execute(
+                        "UPDATE orders SET status = 'CANCELLED', cancel_reason = 'Table vacated with no items', closed_at = ?2, version = version + 1 WHERE id = ?1",
+                        rusqlite::params![oid, now],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE orders SET status = 'CLOSED', closed_at = ?2, version = version + 1 WHERE id = ?1",
+                        rusqlite::params![oid, now],
+                    )?;
+                }
+            }
+
             tx.execute(
                 "UPDATE dining_tables SET status = 'VACANT', merged_into_id = NULL, version = version + 1, updated_at = ?2
                  WHERE id = ?1 OR merged_into_id = ?1",

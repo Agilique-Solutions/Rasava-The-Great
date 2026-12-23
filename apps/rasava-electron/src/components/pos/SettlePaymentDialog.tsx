@@ -14,7 +14,12 @@ import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { CreditCard, Plus, Trash2 } from 'lucide-react';
 import { formatMinor } from '@/lib/permissions';
-import type { OutletSettingsDto, PaymentMethodDto, TaxComponentAmount } from '@/lib/types';
+import type {
+  CustomerDto,
+  OutletSettingsDto,
+  PaymentMethodDto,
+  TaxComponentAmount,
+} from '@/lib/types';
 
 export interface SettleSplitTenderDraft {
   id: string;
@@ -32,6 +37,7 @@ export interface SettlePaymentDialogProps {
   subtotalMinor: number;
   chargesMinor: number;
   discountMinor: number;
+  roundOffMinor?: number;
   taxBreakdown: TaxComponentAmount[];
   grandTotalMinor: number;
   alreadyPaidMinor: number;
@@ -40,15 +46,21 @@ export interface SettlePaymentDialogProps {
   onChangeGuestPhone: (val: string) => void;
   guestName: string;
   onChangeGuestName: (val: string) => void;
+  customers?: CustomerDto[];
+  selectedCustomerId?: string | null;
+  onSelectCustomerId?: (customerId: string | null) => void;
   paymentMethods: PaymentMethodDto[];
   isSettling: boolean;
   errorMessage?: string | null;
   onConfirmSettle: (payload: {
+    customer_id?: string | null;
     tenders: Array<{
       tender_type: string;
       amount_minor: number;
+      tendered_minor?: number;
       tip_minor: number;
       psp_ref?: string;
+      customer_id?: string | null;
     }>;
   }) => void;
 }
@@ -61,6 +73,7 @@ export function SettlePaymentDialog({
   subtotalMinor,
   chargesMinor,
   discountMinor,
+  roundOffMinor = 0,
   taxBreakdown,
   grandTotalMinor,
   alreadyPaidMinor,
@@ -69,6 +82,9 @@ export function SettlePaymentDialog({
   onChangeGuestPhone,
   guestName,
   onChangeGuestName,
+  customers = [],
+  selectedCustomerId = null,
+  onSelectCustomerId,
   paymentMethods,
   isSettling,
   errorMessage,
@@ -154,48 +170,144 @@ export function SettlePaymentDialog({
     singleMethod.toUpperCase().includes('CARD');
 
   const needsCustomer =
-    mode === 'split'
+    balanceDueMinor > 0 &&
+    (mode === 'split'
       ? splits.some((s) => {
           const cfg = methodMap.get(s.tenderType);
           return s.amountMajor > 0 && (cfg?.is_credit || cfg?.requires_customer);
         })
-      : Boolean(selectedCfg?.is_credit || selectedCfg?.requires_customer);
+      : Boolean(selectedCfg?.is_credit || selectedCfg?.requires_customer));
+
+  const creditAmountMinor = useMemo(() => {
+    if (balanceDueMinor <= 0) return 0;
+    if (mode === 'split') {
+      return splits.reduce((sum, s) => {
+        const cfg = methodMap.get(s.tenderType);
+        return cfg?.is_credit ? sum + Math.round((s.amountMajor || 0) * scale) : sum;
+      }, 0);
+    }
+    return selectedCfg?.is_credit ? balanceDueMinor : 0;
+  }, [balanceDueMinor, methodMap, mode, scale, selectedCfg?.is_credit, splits]);
+
+  const usesCredit = creditAmountMinor > 0;
+
+  const matchedCustomer = useMemo(() => {
+    if (selectedCustomerId) {
+      return customers.find((c) => c.id === selectedCustomerId) ?? null;
+    }
+    const normPhone = guestPhone.replace(/\D+/g, '');
+    if (normPhone.length >= 7) {
+      return (
+        customers.find(
+          (c) => (c.phone_e164 ?? '').replace(/\D+/g, '').endsWith(normPhone)
+        ) ?? null
+      );
+    }
+    return null;
+  }, [customers, guestPhone, selectedCustomerId]);
+
+  const creditValidationError = useMemo(() => {
+    if (!usesCredit) return null;
+    if (!matchedCustomer) {
+      return 'Select or match an existing customer account for Credit / Khata.';
+    }
+    if (matchedCustomer.is_blocked) {
+      return `${matchedCustomer.display_name} is blocked from credit.`;
+    }
+    if (!matchedCustomer.is_credit_allowed) {
+      return `Credit is not enabled for ${matchedCustomer.display_name}.`;
+    }
+    if (
+      matchedCustomer.credit_limit_minor > 0 &&
+      matchedCustomer.credit_balance_minor + creditAmountMinor >
+        matchedCustomer.credit_limit_minor
+    ) {
+      return `Exceeds credit limit (${formatMinor(matchedCustomer.credit_limit_minor, sym, decimals)}).`;
+    }
+    return null;
+  }, [creditAmountMinor, decimals, matchedCustomer, sym, usesCredit]);
 
   const splitSumMinor = splits.reduce((acc, s) => acc + Math.round((s.amountMajor || 0) * scale), 0);
   const splitRemainingMinor = balanceDueMinor - splitSumMinor;
   const splitValid =
+    balanceDueMinor === 0 ||
     mode !== 'split' ||
     (splits.length >= 2 &&
-      splits.every((s) => Number.isFinite(s.amountMajor) && s.amountMajor > 0) &&
+      splits.every((s) => {
+        const cfg = methodMap.get(s.tenderType);
+        const refOk = !cfg?.requires_reference || s.pspRef.trim().length > 0;
+        return Number.isFinite(s.amountMajor) && s.amountMajor > 0 && refOk;
+      }) &&
       Math.abs(splitRemainingMinor) <= 1);
 
+  const singleRefValid =
+    balanceDueMinor === 0 ||
+    mode !== 'single' ||
+    !selectedCfg?.requires_reference ||
+    singleRef.trim().length > 0;
+
+  const cashValid =
+    balanceDueMinor === 0 ||
+    !isCashSelected ||
+    cashTendered === undefined ||
+    Math.round(cashTendered * scale) >= balanceDueMinor;
+
   const hasValidCustomer =
-    !needsCustomer || guestPhone.replace(/\D+/g, '').length >= 7;
+    !needsCustomer ||
+    Boolean(matchedCustomer) ||
+    guestPhone.replace(/\D+/g, '').length >= 7;
 
   const cashDeltaMajor =
     cashTendered !== undefined ? Number((cashTendered - balanceDueMajor).toFixed(decimals)) : 0;
 
-  const canConfirm = !isSettling && splitValid && hasValidCustomer && balanceDueMinor > 0;
+  const canConfirm =
+    !isSettling &&
+    splitValid &&
+    singleRefValid &&
+    cashValid &&
+    hasValidCustomer &&
+    !creditValidationError;
 
   const handleConfirm = () => {
-    if (mode === 'split') {
+    const custId = matchedCustomer?.id ?? selectedCustomerId ?? null;
+    if (balanceDueMinor === 0) {
       onConfirmSettle({
-        tenders: splits.map((s) => ({
-          tender_type: s.tenderType,
-          amount_minor: Math.round(s.amountMajor * scale),
-          tip_minor: Math.round((s.tipMajor || 0) * scale),
-          psp_ref: s.pspRef.trim() || undefined,
-        })),
+        customer_id: custId,
+        tenders: [],
       });
       return;
     }
+    if (mode === 'split') {
+      onConfirmSettle({
+        customer_id: custId,
+        tenders: splits.map((s) => {
+          const amt = Math.round(s.amountMajor * scale);
+          const isCash = s.tenderType.toUpperCase().includes('CASH');
+          return {
+            tender_type: s.tenderType,
+            amount_minor: amt,
+            tendered_minor: isCash ? amt : undefined,
+            tip_minor: Math.round((s.tipMajor || 0) * scale),
+            psp_ref: s.pspRef.trim() || undefined,
+            customer_id: methodMap.get(s.tenderType)?.is_credit ? custId : undefined,
+          };
+        }),
+      });
+      return;
+    }
+    const tenderedMinor = isCashSelected
+      ? Math.max(balanceDueMinor, Math.round((cashTendered ?? balanceDueMajor) * scale))
+      : undefined;
     onConfirmSettle({
+      customer_id: custId,
       tenders: [
         {
           tender_type: singleMethod,
           amount_minor: balanceDueMinor,
+          tendered_minor: tenderedMinor,
           tip_minor: Math.round((tipMajor || 0) * scale),
           psp_ref: singleRef.trim() || undefined,
+          customer_id: selectedCfg?.is_credit ? custId : undefined,
         },
       ],
     });
@@ -277,6 +389,17 @@ export function SettlePaymentDialog({
                       </Text>
                     </HStack>
                   ))}
+                  {roundOffMinor !== 0 && (
+                    <HStack justify="between" width="100%">
+                      <Text type="supporting" size="sm" color="secondary">
+                        Round Off
+                      </Text>
+                      <Text type="body" size="sm" hasTabularNumbers>
+                        {roundOffMinor > 0 ? '+' : '-'}
+                        {formatMinor(Math.abs(roundOffMinor), sym, decimals)}
+                      </Text>
+                    </HStack>
+                  )}
                   <Divider />
                   <HStack justify="between" vAlign="center" width="100%">
                     <Text type="body" size="base" weight="semibold">
@@ -289,200 +412,303 @@ export function SettlePaymentDialog({
                 </VStack>
               </Card>
 
-              <SegmentedControl
-                label="Payment Mode"
-                value={mode}
-                onChange={(v) => setMode(v as 'single' | 'split')}
-              >
-                <SegmentedControlItem label="Single Tender" value="single" />
-                <SegmentedControlItem label="Split Tender" value="split" />
-              </SegmentedControl>
-
-              {mode === 'single' ? (
-                <VStack gap={2} width="100%">
-                  <HStack gap={2} width="100%">
-                    <StackItem size="fill">
-                      <Selector
-                        label="Payment Method"
-                        value={singleMethod}
-                        options={activeMethods.map((m) => ({
-                          value: m.code,
-                          label: m.name,
-                        }))}
-                        onChange={(v) => setSingleMethod(String(v))}
-                        width="100%"
-                      />
-                    </StackItem>
-                    <StackItem size="fill">
-                      <NumberInput
-                        label={`Tip (${sym})`}
-                        value={tipMajor}
-                        min={0}
-                        step={1}
-                        onChange={(v) => setTipMajor(v ?? 0)}
-                        width="100%"
-                      />
-                    </StackItem>
-                  </HStack>
-
-                  {isCashSelected && (
-                    <Card variant="muted" padding={3} elevation="none" width="100%">
-                      <VStack gap={2} width="100%">
-                        <HStack gap={2} vAlign="end" width="100%">
-                          <StackItem size="fill">
-                            <NumberInput
-                              label={`Cash Received (${sym})`}
-                              placeholder={String(balanceDueMajor)}
-                              value={cashTendered}
-                              min={0}
-                              onChange={(v) => setCashTendered(v)}
-                              width="100%"
-                            />
-                          </StackItem>
-                          <Button
-                            label="Exact"
-                            variant="secondary"
-                            size="sm"
-                            onClick={() => setCashTendered(balanceDueMajor)}
-                          />
-                        </HStack>
-                        {cashTendered !== undefined && (
-                          <HStack justify="between" width="100%">
-                            <Text type="supporting" size="sm" color="secondary">
-                              {cashDeltaMajor >= 0 ? 'Change to Return' : 'Short by'}
-                            </Text>
-                            <Text
-                              type="body"
-                              weight="bold"
-                              size="sm"
-                              color={cashDeltaMajor >= 0 ? 'accent' : 'primary'}
-                              hasTabularNumbers
-                            >
-                              {sym}
-                              {Math.abs(cashDeltaMajor).toFixed(decimals)}
-                            </Text>
-                          </HStack>
-                        )}
-                      </VStack>
-                    </Card>
-                  )}
-
-                  {showSingleRef && (
-                    <TextInput
-                      label="Reference / Transaction ID"
-                      isOptional={!selectedCfg?.requires_reference}
-                      placeholder="UTR / Auth code..."
-                      value={singleRef}
-                      onChange={setSingleRef}
-                      width="100%"
-                    />
-                  )}
-                </VStack>
+              {balanceDueMinor === 0 ? (
+                <Banner
+                  status="info"
+                  container="section"
+                  title="Zero payable balance"
+                  description="No payment collection required. Confirming will mark the order settled and release the table."
+                />
               ) : (
-                <VStack gap={2} width="100%">
-                  {splits.map((sp, idx) => (
-                    <Card key={sp.id} variant="muted" padding={2} elevation="none" width="100%">
-                      <HStack gap={2} vAlign="end" width="100%">
+                <>
+                  <SegmentedControl
+                    label="Payment Mode"
+                    value={mode}
+                    onChange={(v) => setMode(v as 'single' | 'split')}
+                  >
+                    <SegmentedControlItem label="Single Tender" value="single" />
+                    <SegmentedControlItem label="Split Tender" value="split" />
+                  </SegmentedControl>
+
+                  {mode === 'single' ? (
+                    <VStack gap={2} width="100%">
+                      <HStack gap={2} width="100%">
                         <StackItem size="fill">
                           <Selector
-                            label={`Tender #${idx + 1}`}
-                            value={sp.tenderType}
+                            label="Payment Method"
+                            value={singleMethod}
                             options={activeMethods.map((m) => ({
                               value: m.code,
                               label: m.name,
                             }))}
-                            onChange={(v) =>
-                              setSplits((prev) =>
-                                prev.map((r) =>
-                                  r.id === sp.id ? { ...r, tenderType: String(v) } : r
-                                )
-                              )
-                            }
+                            onChange={(v) => setSingleMethod(String(v))}
                             width="100%"
                           />
                         </StackItem>
                         <StackItem size="fill">
                           <NumberInput
-                            label={`Amount (${sym})`}
-                            value={sp.amountMajor}
+                            label={`Tip (${sym})`}
+                            value={tipMajor}
                             min={0}
-                            onChange={(v) =>
-                              setSplits((prev) =>
-                                prev.map((r) =>
-                                  r.id === sp.id ? { ...r, amountMajor: v ?? 0 } : r
-                                )
-                              )
-                            }
+                            step={1}
+                            onChange={(v) => setTipMajor(v ?? 0)}
                             width="100%"
                           />
                         </StackItem>
-                        {splits.length > 2 && (
-                          <IconButton
-                            icon={<Icon icon={Trash2} size="sm" />}
-                            label="Remove split"
-                            variant="ghost"
-                            size="sm"
-                            onClick={() =>
-                              setSplits((prev) => prev.filter((r) => r.id !== sp.id))
-                            }
-                          />
-                        )}
                       </HStack>
-                    </Card>
-                  ))}
 
-                  <HStack justify="between" vAlign="center" width="100%">
-                    <Button
-                      label="Add Tender"
-                      variant="ghost"
-                      size="sm"
-                      icon={<Icon icon={Plus} size="sm" />}
-                      onClick={() =>
-                        setSplits((prev) => [
-                          ...prev,
-                          {
-                            id: `sp-${Date.now()}`,
-                            tenderType: activeMethods[0]?.code ?? 'CASH',
-                            amountMajor: Math.max(0, Number((splitRemainingMinor / scale).toFixed(decimals))),
-                            tipMajor: 0,
-                            pspRef: '',
-                          },
-                        ])
-                      }
-                    />
-                    <Text
-                      type="supporting"
-                      size="sm"
-                      color={Math.abs(splitRemainingMinor) <= 1 ? 'secondary' : 'primary'}
-                      hasTabularNumbers
-                    >
-                      Remaining: {formatMinor(splitRemainingMinor, sym, decimals)}
-                    </Text>
-                  </HStack>
-                </VStack>
-              )}
+                      {isCashSelected && (
+                        <Card variant="muted" padding={3} elevation="none" width="100%">
+                          <VStack gap={2} width="100%">
+                            <HStack gap={2} vAlign="end" width="100%">
+                              <StackItem size="fill">
+                                <NumberInput
+                                  label={`Cash Received (${sym})`}
+                                  placeholder={String(balanceDueMajor)}
+                                  value={cashTendered}
+                                  min={0}
+                                  onChange={(v) => setCashTendered(v)}
+                                  width="100%"
+                                />
+                              </StackItem>
+                              <Button
+                                label="Exact"
+                                variant="secondary"
+                                size="sm"
+                                onClick={() => setCashTendered(balanceDueMajor)}
+                              />
+                            </HStack>
+                            {cashTendered !== undefined && (
+                              <HStack justify="between" width="100%">
+                                <Text type="supporting" size="sm" color="secondary">
+                                  {cashDeltaMajor >= 0 ? 'Change to Return' : 'Short by'}
+                                </Text>
+                                <Text
+                                  type="body"
+                                  weight="bold"
+                                  size="sm"
+                                  color={cashDeltaMajor >= 0 ? 'accent' : 'primary'}
+                                  hasTabularNumbers
+                                >
+                                  {sym}
+                                  {Math.abs(cashDeltaMajor).toFixed(decimals)}
+                                </Text>
+                              </HStack>
+                            )}
+                          </VStack>
+                        </Card>
+                      )}
 
-              {needsCustomer && (
-                <HStack gap={2} width="100%">
-                  <StackItem size="fill">
-                    <TextInput
-                      label="Customer Phone *"
-                      placeholder="+91..."
-                      value={guestPhone}
-                      onChange={onChangeGuestPhone}
-                      isRequired
-                      width="100%"
-                    />
-                  </StackItem>
-                  <StackItem size="fill">
-                    <TextInput
-                      label="Customer Name"
-                      value={guestName}
-                      onChange={onChangeGuestName}
-                      width="100%"
-                    />
-                  </StackItem>
-                </HStack>
+                      {showSingleRef && (
+                        <TextInput
+                          label="Reference / Transaction ID"
+                          isRequired={Boolean(selectedCfg?.requires_reference)}
+                          isOptional={!selectedCfg?.requires_reference}
+                          placeholder="UTR / Auth code..."
+                          value={singleRef}
+                          onChange={setSingleRef}
+                          width="100%"
+                        />
+                      )}
+                    </VStack>
+                  ) : (
+                    <VStack gap={2} width="100%">
+                      {splits.map((sp, idx) => {
+                        const cfg = methodMap.get(sp.tenderType);
+                        const needsRef =
+                          Boolean(cfg?.requires_reference) ||
+                          sp.tenderType.toUpperCase().includes('UPI') ||
+                          sp.tenderType.toUpperCase().includes('CARD');
+                        return (
+                          <Card key={sp.id} variant="muted" padding={2} elevation="none" width="100%">
+                            <VStack gap={1.5} width="100%">
+                              <HStack gap={2} vAlign="end" width="100%">
+                                <StackItem size="fill">
+                                  <Selector
+                                    label={`Tender #${idx + 1}`}
+                                    value={sp.tenderType}
+                                    options={activeMethods.map((m) => ({
+                                      value: m.code,
+                                      label: m.name,
+                                    }))}
+                                    onChange={(v) =>
+                                      setSplits((prev) =>
+                                        prev.map((r) =>
+                                          r.id === sp.id ? { ...r, tenderType: String(v) } : r
+                                        )
+                                      )
+                                    }
+                                    width="100%"
+                                  />
+                                </StackItem>
+                                <StackItem size="fill">
+                                  <NumberInput
+                                    label={`Amount (${sym})`}
+                                    value={sp.amountMajor}
+                                    min={0}
+                                    onChange={(v) =>
+                                      setSplits((prev) =>
+                                        prev.map((r) =>
+                                          r.id === sp.id ? { ...r, amountMajor: v ?? 0 } : r
+                                        )
+                                      )
+                                    }
+                                    width="100%"
+                                  />
+                                </StackItem>
+                                {splits.length > 2 && (
+                                  <IconButton
+                                    icon={<Icon icon={Trash2} size="sm" />}
+                                    label="Remove split"
+                                    variant="ghost"
+                                    size="sm"
+                                    onClick={() =>
+                                      setSplits((prev) => prev.filter((r) => r.id !== sp.id))
+                                    }
+                                  />
+                                )}
+                              </HStack>
+                              <HStack gap={2} vAlign="end" width="100%">
+                                <StackItem size="fill">
+                                  <NumberInput
+                                    label={`Tip (${sym})`}
+                                    value={sp.tipMajor}
+                                    min={0}
+                                    step={1}
+                                    onChange={(v) =>
+                                      setSplits((prev) =>
+                                        prev.map((r) =>
+                                          r.id === sp.id ? { ...r, tipMajor: v ?? 0 } : r
+                                        )
+                                      )
+                                    }
+                                    width="100%"
+                                  />
+                                </StackItem>
+                                {needsRef && (
+                                  <StackItem size="fill">
+                                    <TextInput
+                                      label="Reference"
+                                      isRequired={Boolean(cfg?.requires_reference)}
+                                      isOptional={!cfg?.requires_reference}
+                                      placeholder="UTR / Auth code..."
+                                      value={sp.pspRef}
+                                      onChange={(v) =>
+                                        setSplits((prev) =>
+                                          prev.map((r) =>
+                                            r.id === sp.id ? { ...r, pspRef: v } : r
+                                          )
+                                        )
+                                      }
+                                      width="100%"
+                                    />
+                                  </StackItem>
+                                )}
+                              </HStack>
+                            </VStack>
+                          </Card>
+                        );
+                      })}
+
+                      <HStack justify="between" vAlign="center" width="100%">
+                        <Button
+                          label="Add Tender"
+                          variant="ghost"
+                          size="sm"
+                          icon={<Icon icon={Plus} size="sm" />}
+                          onClick={() =>
+                            setSplits((prev) => [
+                              ...prev,
+                              {
+                                id: `sp-${Date.now()}`,
+                                tenderType: activeMethods[0]?.code ?? 'CASH',
+                                amountMajor: Math.max(
+                                  0,
+                                  Number((splitRemainingMinor / scale).toFixed(decimals))
+                                ),
+                                tipMajor: 0,
+                                pspRef: '',
+                              },
+                            ])
+                          }
+                        />
+                        <Text
+                          type="supporting"
+                          size="sm"
+                          color={Math.abs(splitRemainingMinor) <= 1 ? 'secondary' : 'primary'}
+                          hasTabularNumbers
+                        >
+                          Remaining: {formatMinor(splitRemainingMinor, sym, decimals)}
+                        </Text>
+                      </HStack>
+                    </VStack>
+                  )}
+
+                  {needsCustomer && (
+                    <VStack gap={2} width="100%">
+                      {customers.length > 0 && (
+                        <Selector
+                          label="Customer Account"
+                          placeholder="Select registered customer..."
+                          value={matchedCustomer?.id ?? ''}
+                          options={[
+                            { value: '', label: 'Walk-in / Phone Match' },
+                            ...customers.map((c) => ({
+                              value: c.id,
+                              label: `${c.display_name}${c.phone_e164 ? ` · ${c.phone_e164}` : ''}`,
+                            })),
+                          ]}
+                          onChange={(val) => {
+                            const id = String(val);
+                            const found = customers.find((c) => c.id === id) ?? null;
+                            onSelectCustomerId?.(found ? found.id : null);
+                            if (found) {
+                              onChangeGuestName(found.display_name);
+                              if (found.phone_e164) onChangeGuestPhone(found.phone_e164);
+                            }
+                          }}
+                          width="100%"
+                        />
+                      )}
+                      <HStack gap={2} width="100%">
+                        <StackItem size="fill">
+                          <TextInput
+                            label="Customer Phone *"
+                            placeholder="+91..."
+                            value={guestPhone}
+                            onChange={onChangeGuestPhone}
+                            isRequired
+                            width="100%"
+                          />
+                        </StackItem>
+                        <StackItem size="fill">
+                          <TextInput
+                            label="Customer Name"
+                            value={guestName}
+                            onChange={onChangeGuestName}
+                            width="100%"
+                          />
+                        </StackItem>
+                      </HStack>
+                      {matchedCustomer && usesCredit && (
+                        <Text type="supporting" size="xsm" color="secondary" hasTabularNumbers>
+                          Credit Balance: {formatMinor(matchedCustomer.credit_balance_minor, sym, decimals)}
+                          {matchedCustomer.credit_limit_minor > 0
+                            ? ` / Limit ${formatMinor(matchedCustomer.credit_limit_minor, sym, decimals)}`
+                            : ''}
+                        </Text>
+                      )}
+                      {creditValidationError && (
+                        <Banner
+                          status="warning"
+                          container="section"
+                          title="Credit check"
+                          description={creditValidationError}
+                        />
+                      )}
+                    </VStack>
+                  )}
+                </>
               )}
             </VStack>
           </LayoutContent>

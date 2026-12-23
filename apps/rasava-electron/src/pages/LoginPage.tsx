@@ -22,11 +22,8 @@ import type { HealthResponse, LoginResponse, TerminalConfig } from '@/lib/types'
 const COVER_IMAGE_URL = './Rasava_Login_Image.png';
 
 const pageStyle: CSSProperties = {
-  minHeight: '100vh',
-  backgroundImage: "url('./Rasava_Login_Bg.png')",
-  backgroundSize: 'cover',
-  backgroundPosition: 'center',
-  backgroundRepeat: 'no-repeat',
+  minHeight: '100%',
+  height: '100%',
 };
 
 export interface LoginPageProps {

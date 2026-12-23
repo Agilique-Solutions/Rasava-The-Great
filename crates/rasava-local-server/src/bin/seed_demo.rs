@@ -313,7 +313,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
              VALUES ('prt-bill', 'Billing Counter', 'TCP_9100', '127.0.0.1', 19101, '80mm', ?1, ?2, NULL, 1, 1, ?3)",
             rusqlite::params![
                 bill_profile_id,
-                serde_json::to_string(&vec!["BILL", "BAR"])?,
+                serde_json::to_string(&vec!["BILL"])?,
                 now
             ],
         )?;
@@ -322,7 +322,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
              VALUES ('prt-kitchen', 'Main Kitchen', 'TCP_9100', '127.0.0.1', 19100, '80mm', ?1, ?2, 'prt-bill', 0, 1, ?3)",
             rusqlite::params![
                 kot_profile_id,
-                serde_json::to_string(&vec!["MAIN", "TANDOOR"])?,
+                serde_json::to_string(&vec!["MAIN", "TANDOOR", "BAR"])?,
                 now
             ],
         )?;

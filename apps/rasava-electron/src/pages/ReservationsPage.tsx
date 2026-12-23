@@ -17,9 +17,9 @@ import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { useToast } from '@astryxdesign/core/Toast';
 import { CalendarClock, Clock, Plus, Search, Trash2, UserCheck, XCircle } from 'lucide-react';
-import { useDashboardToolbar } from '@/components/dashboard/DashboardToolbarContext';
 import { FormDialog } from '@/components/ui/FormDialog';
 import { TablePagination } from '@/components/ui/TablePagination';
+import { WorkspaceHeader } from '@/components/ui/WorkspaceHeader';
 import { rasavaApi } from '@/lib/api';
 import type {
   LoginResponse,
@@ -35,14 +35,16 @@ export function ReservationsPage({
   serverUrl,
   session,
   tables,
+  mode = 'reservations',
 }: {
   serverUrl: string;
   session: LoginResponse;
   tables: TableSummary[];
+  mode?: 'reservations' | 'waitlist';
 }) {
   const toast = useToast();
   const queryClient = useQueryClient();
-  const [viewTab, setViewTab] = useState<'RESERVATIONS' | 'WAITLIST'>('RESERVATIONS');
+  const viewTab = mode === 'waitlist' ? 'WAITLIST' : 'RESERVATIONS';
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'CONFIRMED' | 'SEATED' | 'CANCELLED'>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
   const [page, setPage] = useState(1);
@@ -67,50 +69,6 @@ export function ReservationsPage({
 
   const [seatTableChoice, setSeatTableChoice] = useState<Record<string, string>>({});
 
-  useDashboardToolbar({
-    label: 'Reservations & Waitlist',
-    title: 'Reservations & Waitlist',
-    endContent: (
-      <HStack gap={2} vAlign="center">
-        <TextInput
-          label="Search bookings"
-          isLabelHidden
-          placeholder="Guest name, phone, table..."
-          value={searchQuery}
-          onChange={(v) => {
-            setSearchQuery(v);
-            setPage(1);
-          }}
-          startIcon={Search}
-          hasClear
-          size="sm"
-          width={220}
-          autoComplete="off"
-        />
-        {viewTab === 'RESERVATIONS' ? (
-          <Button
-            label="New Reservation"
-            variant="primary"
-            size="sm"
-            icon={<Icon icon={Plus} size="sm" />}
-            onClick={() => {
-              setAvailCodes(null);
-              setIsResOpen(true);
-            }}
-          />
-        ) : (
-          <Button
-            label="Add Walk-in"
-            variant="primary"
-            size="sm"
-            icon={<Icon icon={Plus} size="sm" />}
-            onClick={() => setIsWaitOpen(true)}
-          />
-        )}
-      </HStack>
-    ),
-  });
-
   const { data: reservations = [] } = useQuery({
     queryKey: ['reservations', serverUrl],
     queryFn: () => rasavaApi.listReservations(serverUrl, session.token),
@@ -121,7 +79,10 @@ export function ReservationsPage({
     queryFn: () => rasavaApi.listWaitlist(serverUrl, session.token),
   });
 
-  const vacantTables = useMemo(() => tables.filter((t) => t.status === 'VACANT'), [tables]);
+  const vacantTables = useMemo(
+    () => tables.filter((t) => t.status === 'VACANT' && !t.merged_into_table_id),
+    [tables]
+  );
 
   const invalidate = () => {
     void queryClient.invalidateQueries({ queryKey: ['reservations'] });
@@ -442,27 +403,58 @@ export function ReservationsPage({
     <>
       <Layout
         height="fill"
+        header={
+          <WorkspaceHeader
+            title={viewTab === 'RESERVATIONS' ? 'Reservations' : 'Waitlist'}
+            endContent={
+              <HStack gap={2} vAlign="center">
+                <TextInput
+                  label={viewTab === 'RESERVATIONS' ? 'Search reservations' : 'Search waitlist'}
+                  isLabelHidden
+                  placeholder="Guest name, phone, table..."
+                  value={searchQuery}
+                  onChange={(v) => {
+                    setSearchQuery(v);
+                    setPage(1);
+                  }}
+                  startIcon={Search}
+                  hasClear
+                  size="sm"
+                  width={220}
+                  autoComplete="off"
+                />
+                {viewTab === 'RESERVATIONS' ? (
+                  <Button
+                    label="New Reservation"
+                    variant="primary"
+                    size="sm"
+                    icon={<Icon icon={Plus} size="sm" />}
+                    onClick={() => {
+                      setAvailCodes(null);
+                      setIsResOpen(true);
+                    }}
+                  />
+                ) : (
+                  <Button
+                    label="Add Walk-in"
+                    variant="primary"
+                    size="sm"
+                    icon={<Icon icon={Plus} size="sm" />}
+                    onClick={() => setIsWaitOpen(true)}
+                  />
+                )}
+              </HStack>
+            }
+          />
+        }
         content={
           <LayoutContent padding={4} isScrollable>
             <VStack gap={4} width="100%">
-              <HStack justify="between" vAlign="center" wrap="wrap" gap={2} width="100%">
-                <SegmentedControl
-                  value={viewTab}
-                  onChange={(v) => {
-                    setViewTab(v as 'RESERVATIONS' | 'WAITLIST');
-                    setPage(1);
-                  }}
-                  label="Bookings View"
-                  size="sm"
-                >
-                  <SegmentedControlItem
-                    value="RESERVATIONS"
-                    label={`Reservations (${reservations.length})`}
-                  />
-                  <SegmentedControlItem value="WAITLIST" label={`Waitlist (${waitlist.length})`} />
-                </SegmentedControl>
-
-                {viewTab === 'RESERVATIONS' && (
+              {viewTab === 'RESERVATIONS' && (
+                <HStack justify="between" vAlign="center" wrap="wrap" gap={2} width="100%">
+                  <Text type="supporting" color="secondary" size="sm">
+                    {reservations.length} {reservations.length === 1 ? 'reservation' : 'reservations'}
+                  </Text>
                   <SegmentedControl
                     value={statusFilter}
                     onChange={(v) => {
@@ -477,15 +469,19 @@ export function ReservationsPage({
                     <SegmentedControlItem value="SEATED" label="Seated" />
                     <SegmentedControlItem value="CANCELLED" label="Cancelled" />
                   </SegmentedControl>
-                )}
-              </HStack>
+                </HStack>
+              )}
 
               {activeItemsCount === 0 ? (
                 <Center axis="both" width="100%" minHeight="320px">
                   <EmptyState
-                    icon={<Icon icon={CalendarClock} size="md" />}
+                    icon={<Icon icon={viewTab === 'RESERVATIONS' ? CalendarClock : Clock} size="md" />}
                     title={viewTab === 'RESERVATIONS' ? 'No reservations' : 'Waitlist is empty'}
-                    description="Use the toolbar button to add a new booking or walk-in party."
+                    description={
+                      viewTab === 'RESERVATIONS'
+                        ? 'Use New Reservation to book a table for an upcoming party.'
+                        : 'Use Add Walk-in to queue guests waiting for a table.'
+                    }
                     isCompact
                   />
                 </Center>

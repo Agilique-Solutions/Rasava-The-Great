@@ -33,7 +33,21 @@
     -webkit-user-select: text;
   }
 
-  .astryx-app-shell-sidenav {
-    border-inline-end: 1px solid var(--color-border);
+  .rasava-titlebar-drag {
+    -webkit-app-region: drag;
+  }
+
+  .rasava-titlebar-no-drag {
+    -webkit-app-region: no-drag;
+  }
+
+  .rasava-win-close-btn:hover {
+    background-color: var(--color-error) !important;
+    color: var(--color-on-error) !important;
+  }
+
+  /* Suppress Astryx ephemeral arrow-key navigation hint popovers */
+  [popover="manual"][role="none"]:has(> span[aria-hidden="true"] kbd) {
+    display: none !important;
   }
 }

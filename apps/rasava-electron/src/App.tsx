@@ -3,8 +3,10 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Center } from '@astryxdesign/core/Center';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { Icon } from '@astryxdesign/core/Icon';
+import { Layout, LayoutContent } from '@astryxdesign/core/Layout';
 import { DashboardShell } from '@/components/DashboardShell';
 import { ServerConfigDialog } from '@/components/ServerConfigDialog';
+import { WindowTitleBar } from '@/components/WindowTitleBar';
 import { RasavaLogo } from '@/icons';
 import {
   discoverMdnsServers,
@@ -257,13 +259,22 @@ export function App() {
 
   if (!config) {
     return (
-      <Center axis="both" style={{ minHeight: '100vh' }}>
-        <EmptyState
-          icon={<Icon icon={RasavaLogo} size="lg" color="accent" />}
-          title="Starting Rasava POS"
-          description="Loading terminal configuration and discovering local servers..."
-        />
-      </Center>
+      <Layout
+        height="fill"
+        style={{ backgroundColor: 'var(--color-background-muted)' }}
+        header={window.rasavaElectron ? <WindowTitleBar surfaceMode="transparent" /> : undefined}
+        content={
+          <LayoutContent padding={0} isScrollable={false}>
+            <Center axis="both" style={{ height: '100%', minHeight: '100%' }}>
+              <EmptyState
+                icon={<Icon icon={RasavaLogo} size="lg" color="accent" />}
+                title="Starting Rasava POS"
+                description="Loading terminal configuration and discovering local servers..."
+              />
+            </Center>
+          </LayoutContent>
+        }
+      />
     );
   }
 
@@ -331,23 +342,41 @@ export function App() {
   return (
     <>
       {!session ? (
-        showSetupWizard ? (
-          <SetupWizardPage
-            config={config}
-            onBack={() => setShowSetupWizard(false)}
-            onInitialized={(s) => void handleLoggedIn(s)}
-          />
-        ) : (
-          <LoginPage
-            config={config}
-            health={health}
-            isCheckingServer={isCheckingServer}
-            onRetryConnect={() => void verifyServerAndSession(config)}
-            onOpenServerConfig={() => setIsServerDialogOpen(true)}
-            onOpenSetupWizard={() => setShowSetupWizard(true)}
-            onLoggedIn={(s) => void handleLoggedIn(s)}
-          />
-        )
+        <Layout
+          height="fill"
+          style={{
+            backgroundImage: "url('./Rasava_Login_Bg.png')",
+            backgroundSize: 'cover',
+            backgroundPosition: 'center',
+            backgroundRepeat: 'no-repeat',
+          }}
+          header={
+            window.rasavaElectron ? (
+              <WindowTitleBar surfaceMode="transparent" />
+            ) : undefined
+          }
+          content={
+            <LayoutContent padding={0} isScrollable={false}>
+              {showSetupWizard ? (
+                <SetupWizardPage
+                  config={config}
+                  onBack={() => setShowSetupWizard(false)}
+                  onInitialized={(s) => void handleLoggedIn(s)}
+                />
+              ) : (
+                <LoginPage
+                  config={config}
+                  health={health}
+                  isCheckingServer={isCheckingServer}
+                  onRetryConnect={() => void verifyServerAndSession(config)}
+                  onOpenServerConfig={() => setIsServerDialogOpen(true)}
+                  onOpenSetupWizard={() => setShowSetupWizard(true)}
+                  onLoggedIn={(s) => void handleLoggedIn(s)}
+                />
+              )}
+            </LayoutContent>
+          }
+        />
       ) : (
         <DashboardShell
           config={config}
@@ -452,9 +481,20 @@ export function App() {
           )}
           {activeRoute === 'reservations' && (
             <ReservationsPage
+              key="reservations"
               serverUrl={serverUrl}
               session={session}
               tables={tables}
+              mode="reservations"
+            />
+          )}
+          {activeRoute === 'waitlist' && (
+            <ReservationsPage
+              key="waitlist"
+              serverUrl={serverUrl}
+              session={session}
+              tables={tables}
+              mode="waitlist"
             />
           )}
           {activeRoute === 'reports' && (

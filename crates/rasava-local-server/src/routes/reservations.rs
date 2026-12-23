@@ -46,7 +46,9 @@ pub async fn check_availability(
             let session = load_auth_session(conn, &headers, &secret)?;
             session.require(Permission::ReservationsManage)?;
             let mut stmt = conn.prepare(
-                "SELECT id, table_code, capacity FROM dining_tables WHERE capacity >= ?1 ORDER BY capacity ASC, table_code ASC",
+                "SELECT id, table_code, capacity FROM dining_tables
+                 WHERE capacity >= ?1 AND status = 'VACANT' AND merged_into_id IS NULL
+                 ORDER BY capacity ASC, table_code ASC",
             )?;
             let candidates = stmt
                 .query_map(rusqlite::params![party_size], |r| {
@@ -146,6 +148,25 @@ pub async fn create_reservation(
             session.require(Permission::ReservationsManage)?;
             let id = new_uuid_v7().to_string();
             let table_id_str = req.table_id.map(|t| t.to_string());
+            if let Some(tid) = &table_id_str {
+                let (cap, merged): (i64, Option<String>) = conn
+                    .query_row(
+                        "SELECT capacity, merged_into_id FROM dining_tables WHERE id = ?1",
+                        rusqlite::params![tid],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .map_err(|_| DbError::BadRequest("assigned table_id not found".into()))?;
+                if merged.is_some() {
+                    return Err(DbError::BadRequest(
+                        "cannot assign reservation to a merged child table".into(),
+                    ));
+                }
+                if cap < req.party_size.max(1) {
+                    return Err(DbError::BadRequest(
+                        "party_size exceeds assigned table capacity".into(),
+                    ));
+                }
+            }
             conn.execute(
                 "INSERT INTO reservations (id, guest_name, guest_phone, party_size, reserved_for, grace_extended_min, table_id, status, notes, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, 'CONFIRMED', ?7, ?8, ?8)",
@@ -199,6 +220,14 @@ pub async fn update_reservation_status(
     let utc_now = state.adjusted_utc_now();
     let now_iso = utc_now.to_rfc3339();
     let status_upper = req.status.trim().to_uppercase();
+    if !matches!(
+        status_upper.as_str(),
+        "CONFIRMED" | "SEATED" | "CANCELLED" | "NO_SHOW"
+    ) {
+        return Err(DbError::BadRequest(format!(
+            "invalid reservation status '{status_upper}'"
+        )));
+    }
     let result = state
         .db
         .write(move |conn| {
@@ -208,19 +237,26 @@ pub async fn update_reservation_status(
             let bdate = compute_business_date(&outlet, utc_now);
             let tx = conn.transaction()?;
 
-            let (guest_name, guest_phone, party_size, existing_table_id, notes): (
+            let (guest_name, guest_phone, party_size, existing_table_id, notes, cur_status): (
                 String,
                 String,
                 i64,
                 Option<String>,
                 Option<String>,
+                String,
             ) = tx
                 .query_row(
-                    "SELECT guest_name, guest_phone, party_size, table_id, notes FROM reservations WHERE id = ?1",
+                    "SELECT guest_name, guest_phone, party_size, table_id, notes, status FROM reservations WHERE id = ?1",
                     rusqlite::params![id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
                 )
                 .map_err(|_| DbError::NotFound("reservation not found".into()))?;
+
+            if status_upper == "SEATED" && cur_status != "CONFIRMED" {
+                return Err(DbError::BadRequest(format!(
+                    "cannot seat reservation in status '{cur_status}'"
+                )));
+            }
 
             let target_table_id = req.table_id.map(|t| t.to_string()).or(existing_table_id);
 
@@ -373,18 +409,24 @@ pub async fn seat_waitlist(
             let bdate = compute_business_date(&outlet, utc_now);
             let tx = conn.transaction()?;
 
-            let (guest_name, guest_phone, party_size, notes): (
+            let (guest_name, guest_phone, party_size, notes, wl_status): (
                 String,
                 String,
                 i64,
                 Option<String>,
+                String,
             ) = tx
                 .query_row(
-                    "SELECT guest_name, guest_phone, party_size, notes FROM waitlist_entries WHERE id = ?1",
+                    "SELECT guest_name, guest_phone, party_size, notes, status FROM waitlist_entries WHERE id = ?1",
                     rusqlite::params![id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
                 .map_err(|_| DbError::NotFound("waitlist entry not found".into()))?;
+            if wl_status != "WAITING" {
+                return Err(DbError::BadRequest(format!(
+                    "cannot seat waitlist entry in status '{wl_status}'"
+                )));
+            }
 
             let (order_id, _) = seat_table_order_tx(
                 &tx,
@@ -429,7 +471,10 @@ pub async fn delete_waitlist(
         .write(move |conn| {
             let session = load_auth_session(conn, &headers, &secret)?;
             session.require(Permission::ReservationsManage)?;
-            conn.execute("DELETE FROM waitlist_entries WHERE id = ?1", rusqlite::params![id])?;
+            let affected = conn.execute("DELETE FROM waitlist_entries WHERE id = ?1", rusqlite::params![id])?;
+            if affected == 0 {
+                return Err(DbError::NotFound("waitlist entry not found".into()));
+            }
             Ok(())
         })
         .await?;

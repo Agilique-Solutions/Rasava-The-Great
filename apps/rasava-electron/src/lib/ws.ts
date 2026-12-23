@@ -31,6 +31,8 @@ export function useFloorEvents(serverUrl: string, enabled: boolean): WsConnectio
           void queryClient.invalidateQueries({ queryKey: ['tables'] });
           void queryClient.invalidateQueries({ queryKey: ['orders'] });
           void queryClient.invalidateQueries({ queryKey: ['kots'] });
+          void queryClient.invalidateQueries({ queryKey: ['customers'] });
+          void queryClient.invalidateQueries({ queryKey: ['reservations'] });
         }
         hasConnectedOnce = true;
       };

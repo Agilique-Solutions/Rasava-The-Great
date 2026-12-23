@@ -404,8 +404,9 @@ function createWindow() {
         y: winState.y,
         minWidth: 1024,
         minHeight: 700,
-        title: 'Rasava POS',
-        backgroundColor: '#f7f7f8',
+        title: 'Rasava Orbit',
+        backgroundColor: '#f1f4f7',
+        frame: false,
         autoHideMenuBar: true,
         webPreferences: {
             preload: path.join(__dirname, 'preload.mjs'),
@@ -578,6 +579,27 @@ ipcMain.handle('rasava:toggle-fullscreen', () => {
     const next = !mainWindow.isFullScreen();
     mainWindow.setFullScreen(next);
     return next;
+});
+ipcMain.handle('rasava:minimize-window', () => {
+    if (!mainWindow || mainWindow.isDestroyed())
+        return;
+    mainWindow.minimize();
+});
+ipcMain.handle('rasava:toggle-maximize-window', () => {
+    if (!mainWindow || mainWindow.isDestroyed())
+        return false;
+    if (mainWindow.isMaximized()) {
+        mainWindow.unmaximize();
+    }
+    else {
+        mainWindow.maximize();
+    }
+    return mainWindow.isMaximized();
+});
+ipcMain.handle('rasava:close-window', () => {
+    if (!mainWindow || mainWindow.isDestroyed())
+        return;
+    mainWindow.close();
 });
 ipcMain.handle('rasava:set-keep-awake', (_event, enabled) => {
     if (enabled) {

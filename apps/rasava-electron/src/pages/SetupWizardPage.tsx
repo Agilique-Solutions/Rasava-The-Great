@@ -17,11 +17,8 @@ import { rasavaApi } from '@/lib/api';
 import type { InitializeOutletRequest, LoginResponse, TerminalConfig } from '@/lib/types';
 
 const pageStyle: CSSProperties = {
-  minHeight: '100vh',
-  backgroundImage: "url('./Rasava_Login_Bg.png')",
-  backgroundSize: 'cover',
-  backgroundPosition: 'center',
-  backgroundRepeat: 'no-repeat',
+  minHeight: '100%',
+  height: '100%',
 };
 
 type RegionPresetId = 'IN_GST' | 'AE_VAT' | 'GB_VAT' | 'US_SALES' | 'GLOBAL_NONE';
@@ -390,7 +387,7 @@ export function SetupWizardPage({
   return (
     <Center axis="both" padding={6} style={pageStyle}>
       <Card padding={6} width="100%" maxWidth={900} elevation="low">
-        <ScrollableArea label="Outlet setup form" style={{ maxHeight: 'calc(100vh - 64px)' }}>
+        <ScrollableArea label="Outlet setup form" style={{ maxHeight: 'calc(100vh - 104px)' }}>
           <form onSubmit={handleSubmit} style={{ width: '100%' }}>
             <VStack gap={5} width="100%">
               <HStack justify="between" vAlign="center" width="100%">

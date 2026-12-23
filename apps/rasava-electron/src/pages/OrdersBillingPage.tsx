@@ -1,6 +1,7 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Badge } from '@astryxdesign/core/Badge';
+import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
 import { Center } from '@astryxdesign/core/Center';
@@ -42,7 +43,6 @@ import {
   SlidersHorizontal,
   Trash2,
 } from 'lucide-react';
-import { useDashboardToolbar } from '@/components/dashboard/DashboardToolbarContext';
 import {
   CancelKotItemDialog,
   type CancelItemTarget,
@@ -50,12 +50,15 @@ import {
 import { FormDialog, ManagerPinInput } from '@/components/ui/FormDialog';
 import { SidePane } from '@/components/ui/SidePane';
 import { TablePagination } from '@/components/ui/TablePagination';
+import { WorkspaceHeader } from '@/components/ui/WorkspaceHeader';
 import { rasavaApi } from '@/lib/api';
 import { formatMinor, hasPermission } from '@/lib/permissions';
 import {
   getChannelLabel,
   getOrderStatusDisplay,
   getPaymentStatusDisplay,
+  isCancelledInvoiceStatus,
+  isVoidKotStatus,
 } from '@/lib/presenters';
 import { formatReceiptToHtml, printHtmlOrPopup } from '@/lib/print';
 import type {
@@ -143,7 +146,9 @@ export function OrdersBillingPage({
   const [equalParts, setEqualParts] = useState<number>(2);
   const [percentSharesStr, setPercentSharesStr] = useState('50, 50');
   const [amountSharesStr, setAmountSharesStr] = useState('');
-  const [itemBuckets, setItemBuckets] = useState<Record<string, number>>({});
+  const [splitQtyState, setSplitQtyState] = useState<
+    Record<string, { bucket: number; qty: number }>
+  >({});
   const [splitPreview, setSplitPreview] = useState<SplitPreviewResponse | null>(null);
 
   // Payment settlement dialog
@@ -161,43 +166,57 @@ export function OrdersBillingPage({
   // Receipt preview dialog
   const [receiptData, setReceiptData] = useState<InvoiceReceiptDto | null>(null);
 
+  useEffect(() => {
+    setDrawerOrderId(selectedOrderId);
+    setPayInvoice(null);
+    setRefundInvoice(null);
+    setIsSplitOpen(false);
+    setSplitPreview(null);
+    setReceiptData(null);
+    setVoidTarget(null);
+    setCompTarget(null);
+    setIsCancelOpen(false);
+    setManagerPin('');
+  }, [selectedOrderId]);
+
+  const activePaymentMethods = useMemo(
+    () =>
+      outlet?.payment_methods?.filter((m) => m.is_active) ?? [
+        {
+          code: 'CASH',
+          name: 'Cash',
+          is_credit: false,
+          requires_reference: false,
+          requires_customer: false,
+          is_active: true,
+          display_order: 1,
+        },
+        {
+          code: 'UPI_STATIC_REF',
+          name: 'UPI',
+          is_credit: false,
+          requires_reference: false,
+          requires_customer: false,
+          is_active: true,
+          display_order: 2,
+        },
+        {
+          code: 'CARD_EDC',
+          name: 'Card',
+          is_credit: false,
+          requires_reference: false,
+          requires_customer: false,
+          is_active: true,
+          display_order: 3,
+        },
+      ],
+    [outlet?.payment_methods]
+  );
+
   const openDrawer = (id: string) => {
     setDrawerOrderId(id);
     onSelectOrderId(id);
   };
-
-  useDashboardToolbar({
-    label: 'Orders',
-    title: 'Orders',
-    endContent: (
-      <HStack gap={2} vAlign="center">
-        <TextInput
-          label="Search orders"
-          isLabelHidden
-          value={searchQuery}
-          onChange={(val) => {
-            setSearchQuery(val);
-            setPage(1);
-          }}
-          placeholder="Search order, table, guest..."
-          startIcon={Search}
-          hasClear
-          size="sm"
-          width={220}
-          autoComplete="off"
-        />
-        {onNewOrderInPos && (
-          <Button
-            label="New Order in POS"
-            variant="primary"
-            size="sm"
-            icon={<Icon icon={Plus} size="sm" />}
-            onClick={onNewOrderInPos}
-          />
-        )}
-      </HStack>
-    ),
-  });
 
   const activeCount = useMemo(
     () => orders.filter((o) => ['ACTIVE', 'IN_KITCHEN', 'SERVED'].includes(o.status)).length,
@@ -355,14 +374,35 @@ export function OrdersBillingPage({
   });
 
   const reopenTableMutation = useMutation({
-    mutationFn: (tableId: string) =>
-      rasavaApi.reopenTable(serverUrl, session.token, tableId, {}),
+    mutationFn: () =>
+      detail?.table_id
+        ? rasavaApi.reopenTable(serverUrl, session.token, detail.table_id, {})
+        : rasavaApi.reopenOrder(serverUrl, session.token, detail!.id, {
+            expected_version: detail?.version,
+          }),
     onSuccess: () => {
       invalidateBillingQueries(queryClient);
-      toast({ body: 'Table reopened for ordering' });
+      toast({ body: 'Order reopened for editing' });
     },
     onError: (err) =>
       toast({ type: 'error', body: err instanceof Error ? err.message : 'Reopen failed' }),
+  });
+
+  const cancelInvoiceMutation = useMutation({
+    mutationFn: (invoiceId: string) =>
+      rasavaApi.cancelInvoice(serverUrl, session.token, invoiceId, {
+        reason: 'Cancelled from Orders & Billing',
+        expected_order_version: detail?.version,
+      }),
+    onSuccess: (res) => {
+      invalidateBillingQueries(queryClient);
+      const count = res.cancelled_invoice_ids.length;
+      toast({
+        body: `Cancelled ${count} unpaid ${count === 1 ? 'bill' : 'bills'}. Items returned to unbilled pool.`,
+      });
+    },
+    onError: (err) =>
+      toast({ type: 'error', body: err instanceof Error ? err.message : 'Cancel bill failed' }),
   });
 
   const updateGuestMutation = useMutation({
@@ -475,10 +515,16 @@ export function OrdersBillingPage({
     const grouped = new Map<number, InvoiceLineSplitInput[]>();
     for (const item of detail?.items ?? []) {
       const remainingTh = item.qty_thousandths - item.invoiced_qty_th;
-      if (remainingTh <= 0 || item.kot_status === 'VOIDED') continue;
-      const bucket = itemBuckets[item.id] ?? 1;
+      if (remainingTh <= 0 || isVoidKotStatus(item.kot_status)) continue;
+      const entry = splitQtyState[item.id];
+      const bucket = entry?.bucket ?? 1;
+      const selectedQtyTh =
+        entry !== undefined
+          ? Math.min(remainingTh, Math.max(0, Math.round(entry.qty * 1000)))
+          : remainingTh;
+      if (selectedQtyTh <= 0) continue;
       const arr = grouped.get(bucket) ?? [];
-      arr.push({ order_item_id: item.id, qty_thousandths: remainingTh });
+      arr.push({ order_item_id: item.id, qty_thousandths: selectedQtyTh });
       grouped.set(bucket, arr);
     }
     const entries = Array.from(grouped.entries()).sort((a, b) => a[0] - b[0]);
@@ -487,6 +533,80 @@ export function OrdersBillingPage({
       split_labels: entries.map((e) => `Split ${e[0]}`),
     };
   };
+
+  const splitValidationError = useMemo(() => {
+    if (!isSplitOpen) return null;
+    if (splitMode === 'EQUAL') {
+      if (equalParts < 2 || equalParts > 20) return 'Choose between 2 and 20 equal splits.';
+      return null;
+    }
+    if (splitMode === 'PERCENTAGES') {
+      const pcts = percentSharesStr
+        .split(',')
+        .map((s) => Number(s.trim()))
+        .filter((n) => Number.isFinite(n) && n > 0);
+      if (pcts.length < 2) return 'Enter at least 2 percentage shares.';
+      const sum = pcts.reduce((a, b) => a + b, 0);
+      if (Math.abs(sum - 100) > 0.05) return `Percentages must sum to 100% (currently ${sum.toFixed(2)}%).`;
+      return null;
+    }
+    if (splitMode === 'AMOUNTS') {
+      const amts = amountSharesStr
+        .split(',')
+        .map((s) => Number(s.trim()))
+        .filter((n) => Number.isFinite(n) && n > 0);
+      if (amts.length < 2) return 'Enter at least 2 positive amounts.';
+      return null;
+    }
+    const selectedItemsCount = (detail?.items ?? []).reduce((cnt, item) => {
+      const remainingTh = item.qty_thousandths - item.invoiced_qty_th;
+      if (remainingTh <= 0 || isVoidKotStatus(item.kot_status)) return cnt;
+      const entry = splitQtyState[item.id];
+      const q = entry !== undefined ? entry.qty : remainingTh / 1000;
+      return q > 0 ? cnt + 1 : cnt;
+    }, 0);
+    if (selectedItemsCount === 0) return 'Select at least 1 unbilled item quantity to split.';
+    return null;
+  }, [amountSharesStr, detail?.items, equalParts, isSplitOpen, percentSharesStr, splitMode, splitQtyState]);
+
+  const payValidationError = useMemo(() => {
+    if (!payInvoice) return null;
+    const dueMinor = Math.max(0, payInvoice.total_minor - payInvoice.paid_minor);
+    if (dueMinor <= 0) return null;
+    const methodMap = new Map(activePaymentMethods.map((m) => [m.code, m]));
+    let sumMinor = 0;
+    for (const row of tenders) {
+      const amt = Math.round((Number(row.amountMajor) || 0) * minorScale);
+      if (amt <= 0) return 'Each tender amount must be greater than 0.';
+      sumMinor += amt;
+      const cfg = methodMap.get(row.tender_type);
+      if (cfg?.requires_reference && !row.psp_ref.trim()) {
+        return `${cfg.name} requires a Reference / Transaction ID.`;
+      }
+      if (cfg?.is_credit) {
+        const cust = customers.find((c) => c.id === row.customer_id);
+        if (!cust) return `${cfg.name} requires selecting a customer account.`;
+        if (cust.is_blocked) return `${cust.display_name} is blocked from credit.`;
+        if (!cust.is_credit_allowed) return `Credit is not allowed for ${cust.display_name}.`;
+        if (cust.credit_limit_minor > 0 && cust.credit_balance_minor + amt > cust.credit_limit_minor) {
+          return `Exceeds ${cust.display_name} credit limit.`;
+        }
+      }
+    }
+    if (sumMinor > dueMinor) {
+      return 'Total tenders exceed the remaining invoice balance.';
+    }
+    return null;
+  }, [activePaymentMethods, customers, minorScale, payInvoice, tenders]);
+
+  const refundMaxMinor = refundInvoice
+    ? Math.max(0, refundInvoice.paid_minor - refundInvoice.refunded_minor)
+    : 0;
+  const refundInputMinor = Math.round((Number(refundAmountMajor) || 0) * minorScale);
+  const refundValidationError =
+    refundInvoice && (refundInputMinor <= 0 || refundInputMinor > refundMaxMinor)
+      ? `Refund amount must be between 0.01 and ${formatMinor(refundMaxMinor, outlet?.currency_symbol, outlet?.minor_unit_decimals)}.`
+      : null;
 
   const previewSplitMutation = useMutation({
     mutationFn: () => {
@@ -728,7 +848,7 @@ export function OrdersBillingPage({
   const unbilledCount = useMemo(
     () =>
       (detail?.items ?? []).filter(
-        (it) => it.kot_status !== 'VOIDED' && it.qty_thousandths > it.invoiced_qty_th
+        (it) => !isVoidKotStatus(it.kot_status) && it.qty_thousandths > it.invoiced_qty_th
       ).length,
     [detail?.items]
   );
@@ -737,6 +857,39 @@ export function OrdersBillingPage({
     <>
       <Layout
         height="fill"
+        header={
+          <WorkspaceHeader
+            title="Orders"
+            endContent={
+              <HStack gap={2} vAlign="center">
+                <TextInput
+                  label="Search orders"
+                  isLabelHidden
+                  value={searchQuery}
+                  onChange={(val) => {
+                    setSearchQuery(val);
+                    setPage(1);
+                  }}
+                  placeholder="Search order, table, guest..."
+                  startIcon={Search}
+                  hasClear
+                  size="sm"
+                  width={220}
+                  autoComplete="off"
+                />
+                {onNewOrderInPos && (
+                  <Button
+                    label="New Order in POS"
+                    variant="primary"
+                    size="sm"
+                    icon={<Icon icon={Plus} size="sm" />}
+                    onClick={onNewOrderInPos}
+                  />
+                )}
+              </HStack>
+            }
+          />
+        }
         content={
           <LayoutContent padding={4} isScrollable>
             <VStack gap={4} width="100%">
@@ -819,7 +972,15 @@ export function OrdersBillingPage({
       <SidePane
         isOpen={Boolean(drawerOrderId)}
         onOpenChange={(open) => {
-          if (!open) setDrawerOrderId(null);
+          if (!open) {
+            setDrawerOrderId(null);
+            onSelectOrderId(null);
+            setPayInvoice(null);
+            setRefundInvoice(null);
+            setIsSplitOpen(false);
+            setSplitPreview(null);
+            setReceiptData(null);
+          }
         }}
         width={680}
         title={detail ? `${detail.order_number}` : 'Order Details'}
@@ -856,18 +1017,16 @@ export function OrdersBillingPage({
                 )}
               </HStack>
               <HStack gap={2} vAlign="center" wrap="wrap">
-                {detail.table_id &&
-                  detail.status === 'BILLED' &&
-                  hasPermission(session, 'pos.reopen') && (
-                    <Button
-                      label="Reopen Table"
-                      variant="secondary"
-                      size="sm"
-                      icon={<Icon icon={RotateCcw} size="sm" />}
-                      isLoading={reopenTableMutation.isPending}
-                      onClick={() => reopenTableMutation.mutate(detail.table_id!)}
-                    />
-                  )}
+                {detail.status === 'BILLED' && hasPermission(session, 'pos.reopen') && (
+                  <Button
+                    label={detail.table_id ? 'Reopen Table' : 'Reopen Order'}
+                    variant="secondary"
+                    size="sm"
+                    icon={<Icon icon={RotateCcw} size="sm" />}
+                    isLoading={reopenTableMutation.isPending}
+                    onClick={() => reopenTableMutation.mutate()}
+                  />
+                )}
                 {detail.status !== 'CANCELLED' && detail.status !== 'CLOSED' && (
                   <>
                     <Button
@@ -903,7 +1062,7 @@ export function OrdersBillingPage({
                 {detail.items.map((item) => {
                   const remaining = (item.qty_thousandths - item.invoiced_qty_th) / 1000;
                   const qtyNum = item.qty_thousandths / 1000;
-                  const isVoided = item.kot_status === 'VOIDED';
+                  const isVoided = isVoidKotStatus(item.kot_status);
                   return (
                     <HStack key={item.id} justify="between" vAlign="center" gap={2} wrap="wrap" width="100%">
                       <VStack gap={0.5} style={{ minWidth: 180, flex: 1 }}>
@@ -998,6 +1157,7 @@ export function OrdersBillingPage({
                           key={charge.id}
                           label={charge.name}
                           value={enabled}
+                          isDisabled={detail.status !== 'OPEN'}
                           onChange={(checked) => {
                             const currentIds = detail.applied_charges.map((c) => c.charge_id);
                             const nextIds = checked
@@ -1018,6 +1178,7 @@ export function OrdersBillingPage({
                 placeholder={String(detail.discount_minor / minorScale)}
                 value={discountInput}
                 onChange={setDiscountInput}
+                isDisabled={detail.status !== 'OPEN'}
                 size="sm"
                 width="100%"
               />
@@ -1025,7 +1186,7 @@ export function OrdersBillingPage({
                 label="Apply Discount"
                 variant="secondary"
                 size="sm"
-                isDisabled={!hasPermission(session, 'pos.discount')}
+                isDisabled={detail.status !== 'OPEN' || !hasPermission(session, 'pos.discount')}
                 isLoading={discountMutation.isPending}
                 onClick={() => discountMutation.mutate()}
               />
@@ -1125,11 +1286,22 @@ export function OrdersBillingPage({
                       size="sm"
                       icon={<Icon icon={Scissors} size="sm" />}
                       onClick={() => {
-                        const buckets: Record<string, number> = {};
-                        detail.items.forEach((it, idx) => {
-                          buckets[it.id] = (idx % 2) + 1;
-                        });
-                        setItemBuckets(buckets);
+                        const nextQtyState: Record<string, { bucket: number; qty: number }> = {};
+                        detail.items
+                          .filter(
+                            (it) =>
+                              !isVoidKotStatus(it.kot_status) &&
+                              it.qty_thousandths > it.invoiced_qty_th
+                          )
+                          .forEach((it, idx) => {
+                            nextQtyState[it.id] = {
+                              bucket: (idx % 2) + 1,
+                              qty: Number(
+                                ((it.qty_thousandths - it.invoiced_qty_th) / 1000).toFixed(3)
+                              ),
+                            };
+                          });
+                        setSplitQtyState(nextQtyState);
                         setSplitPreview(null);
                         setIsSplitOpen(true);
                       }}
@@ -1144,7 +1316,21 @@ export function OrdersBillingPage({
                 Invoices & Multi-Tender Settlement ({detail.invoices.length})
               </Text>
               {detail.invoices.map((inv) => {
-                const dueMinor = Math.max(0, inv.total_minor - inv.paid_minor);
+                const isCancelled = isCancelledInvoiceStatus(inv.status);
+                const isCreditNote = inv.doc_type === 'CREDIT_NOTE';
+                const dueMinor =
+                  isCreditNote || isCancelled ? 0 : Math.max(0, inv.total_minor - inv.paid_minor);
+                const maxRefundable =
+                  isCreditNote || isCancelled
+                    ? 0
+                    : Math.max(0, inv.paid_minor - inv.refunded_minor);
+                const canCancelUnpaid =
+                  !isCreditNote &&
+                  !isCancelled &&
+                  inv.status === 'ISSUED' &&
+                  inv.paid_minor === 0 &&
+                  (hasPermission(session, 'pos.void_item') ||
+                    hasPermission(session, 'pos.reopen'));
                 return (
                   <Card key={inv.id} variant="muted" padding={3} elevation="none" width="100%">
                     <VStack gap={2} width="100%">
@@ -1153,8 +1339,18 @@ export function OrdersBillingPage({
                           <Text type="body" weight="bold" size="sm">
                             {inv.invoice_number}
                           </Text>
+                          {isCreditNote && <Badge label="CREDIT NOTE" variant="info" />}
                           {inv.split_label && <Badge label={inv.split_label} variant="info" />}
-                          <Badge label={inv.status} variant={inv.status === 'PAID' ? 'success' : 'warning'} />
+                          <Badge
+                            label={inv.status}
+                            variant={
+                              isCancelled
+                                ? 'error'
+                                : inv.status === 'PAID'
+                                  ? 'success'
+                                  : 'warning'
+                            }
+                          />
                         </HStack>
                         <Text type="body" weight="bold" size="sm" hasTabularNumbers>
                           {formatMinor(inv.total_minor, outlet?.currency_symbol, outlet?.minor_unit_decimals)}
@@ -1162,8 +1358,11 @@ export function OrdersBillingPage({
                       </HStack>
                       <Text type="supporting" color="secondary" size="xsm">
                         Paid: {formatMinor(inv.paid_minor, outlet?.currency_symbol, outlet?.minor_unit_decimals)} · Due:{' '}
-                        {formatMinor(dueMinor, outlet?.currency_symbol, outlet?.minor_unit_decimals)} · Prints:{' '}
-                        {inv.reprint_count}
+                        {formatMinor(dueMinor, outlet?.currency_symbol, outlet?.minor_unit_decimals)}
+                        {inv.refunded_minor > 0
+                          ? ` · Refunded: ${formatMinor(inv.refunded_minor, outlet?.currency_symbol, outlet?.minor_unit_decimals)}`
+                          : ''}{' '}
+                        · Prints: {inv.reprint_count}
                       </Text>
                       <HStack gap={1.5} wrap="wrap">
                         {dueMinor > 0 && hasPermission(session, 'pos.settle') && (
@@ -1176,8 +1375,10 @@ export function OrdersBillingPage({
                               setPayInvoice(inv);
                               setTenders([
                                 {
-                                  tender_type: outlet?.payment_methods?.[0]?.code ?? 'CASH',
-                                  amountMajor: (dueMinor / minorScale).toFixed(outlet?.minor_unit_decimals ?? 2),
+                                  tender_type: activePaymentMethods[0]?.code ?? 'CASH',
+                                  amountMajor: (dueMinor / minorScale).toFixed(
+                                    outlet?.minor_unit_decimals ?? 2
+                                  ),
                                   tipMajor: '0',
                                   psp_ref: '',
                                   customer_id: detail.customer_id ?? '',
@@ -1193,7 +1394,17 @@ export function OrdersBillingPage({
                           icon={<Icon icon={Printer} size="sm" />}
                           onClick={() => void openReceipt(inv.id)}
                         />
-                        {inv.paid_minor > 0 && hasPermission(session, 'pos.refund') && (
+                        {canCancelUnpaid && (
+                          <Button
+                            label="Cancel Unpaid Bill"
+                            variant="ghost"
+                            size="sm"
+                            icon={<Icon icon={Ban} size="sm" />}
+                            isLoading={cancelInvoiceMutation.isPending}
+                            onClick={() => cancelInvoiceMutation.mutate(inv.id)}
+                          />
+                        )}
+                        {maxRefundable > 0 && hasPermission(session, 'pos.refund') && (
                           <>
                             <Button
                               label="Refund"
@@ -1202,9 +1413,13 @@ export function OrdersBillingPage({
                               onClick={() => {
                                 setRefundInvoice(inv);
                                 setRefundAmountMajor(
-                                  (inv.paid_minor / minorScale).toFixed(outlet?.minor_unit_decimals ?? 2)
+                                  (maxRefundable / minorScale).toFixed(
+                                    outlet?.minor_unit_decimals ?? 2
+                                  )
                                 );
+                                setRefundTender(activePaymentMethods[0]?.code ?? 'CASH');
                                 setRefundReason('');
+                                setManagerPin('');
                               }}
                             />
                             <Button
@@ -1228,11 +1443,15 @@ export function OrdersBillingPage({
       {/* Split Modal */}
       <FormDialog
         isOpen={isSplitOpen}
-        onClose={() => setIsSplitOpen(false)}
-        width={580}
+        onClose={() => {
+          setIsSplitOpen(false);
+          setSplitPreview(null);
+        }}
+        width={600}
         title="Split Order Into Multiple Invoices"
         subtitle="Equal, Percentage, Amount, or Item-by-Item splitting with live tax preview."
         submitLabel="Create Split Invoices"
+        isSubmitDisabled={Boolean(splitValidationError)}
         isSubmitting={confirmSplitMutation.isPending}
         onSubmit={() => confirmSplitMutation.mutate()}
       >
@@ -1257,7 +1476,10 @@ export function OrdersBillingPage({
             value={equalParts}
             min={2}
             max={20}
-            onChange={(v) => setEqualParts(v ?? 2)}
+            onChange={(v) => {
+              setEqualParts(v ?? 2);
+              setSplitPreview(null);
+            }}
             width="100%"
           />
         )}
@@ -1266,7 +1488,10 @@ export function OrdersBillingPage({
             label="Percentage Shares (comma-separated, sums to 100)"
             placeholder="50, 50"
             value={percentSharesStr}
-            onChange={setPercentSharesStr}
+            onChange={(v) => {
+              setPercentSharesStr(v);
+              setSplitPreview(null);
+            }}
             width="100%"
           />
         )}
@@ -1275,31 +1500,74 @@ export function OrdersBillingPage({
             label={`Amount Shares (${outlet?.currency_symbol ?? ''})`}
             placeholder="500, 350"
             value={amountSharesStr}
-            onChange={setAmountSharesStr}
+            onChange={(v) => {
+              setAmountSharesStr(v);
+              setSplitPreview(null);
+            }}
             width="100%"
           />
         )}
         {splitMode === 'ITEMS' && (
           <VStack gap={2} width="100%">
             {(detail?.items ?? [])
-              .filter((i) => i.kot_status !== 'VOIDED' && i.qty_thousandths > i.invoiced_qty_th)
-              .map((item) => (
-                <HStack key={item.id} justify="between" vAlign="center" width="100%">
-                  <Text type="body" size="sm">
-                    {(item.qty_thousandths - item.invoiced_qty_th) / 1000}x {item.name}
-                  </Text>
-                  <NumberInput
-                    label="Split #"
-                    isLabelHidden
-                    value={itemBuckets[item.id] ?? 1}
-                    min={1}
-                    max={8}
-                    onChange={(v) => setItemBuckets((prev) => ({ ...prev, [item.id]: v ?? 1 }))}
-                    width={90}
-                  />
-                </HStack>
-              ))}
+              .filter(
+                (i) => !isVoidKotStatus(i.kot_status) && i.qty_thousandths > i.invoiced_qty_th
+              )
+              .map((item) => {
+                const maxQty = Number(
+                  ((item.qty_thousandths - item.invoiced_qty_th) / 1000).toFixed(3)
+                );
+                const cur = splitQtyState[item.id] ?? { bucket: 1, qty: maxQty };
+                return (
+                  <HStack key={item.id} justify="between" vAlign="center" gap={2} width="100%">
+                    <Text type="body" size="sm" style={{ flex: 1 }}>
+                      {item.name} (max {maxQty})
+                    </Text>
+                    <NumberInput
+                      label="Qty"
+                      isLabelHidden
+                      value={cur.qty}
+                      min={0}
+                      max={maxQty}
+                      step={1}
+                      onChange={(v) => {
+                        setSplitQtyState((prev) => ({
+                          ...prev,
+                          [item.id]: {
+                            bucket: prev[item.id]?.bucket ?? 1,
+                            qty: Math.min(maxQty, Math.max(0, v ?? 0)),
+                          },
+                        }));
+                        setSplitPreview(null);
+                      }}
+                      width={86}
+                    />
+                    <NumberInput
+                      label="Split #"
+                      isLabelHidden
+                      value={cur.bucket}
+                      min={1}
+                      max={8}
+                      onChange={(v) => {
+                        setSplitQtyState((prev) => ({
+                          ...prev,
+                          [item.id]: {
+                            bucket: Math.max(1, Math.min(8, v ?? 1)),
+                            qty: prev[item.id]?.qty ?? maxQty,
+                          },
+                        }));
+                        setSplitPreview(null);
+                      }}
+                      width={80}
+                    />
+                  </HStack>
+                );
+              })}
           </VStack>
+        )}
+
+        {splitValidationError && (
+          <Banner status="warning" container="section" title={splitValidationError} />
         )}
 
         <Button
@@ -1307,6 +1575,7 @@ export function OrdersBillingPage({
           variant="secondary"
           size="sm"
           icon={<Icon icon={RefreshCw} size="sm" />}
+          isDisabled={Boolean(splitValidationError)}
           isLoading={previewSplitMutation.isPending}
           onClick={() => previewSplitMutation.mutate()}
         />
@@ -1338,28 +1607,22 @@ export function OrdersBillingPage({
         onClose={() => setPayInvoice(null)}
         width={540}
         title={`Settle ${payInvoice?.invoice_number ?? ''}`}
-        subtitle={`Total ${formatMinor(payInvoice?.total_minor ?? 0, outlet?.currency_symbol, outlet?.minor_unit_decimals)}`}
+        subtitle={`Total ${formatMinor(payInvoice?.total_minor ?? 0, outlet?.currency_symbol, outlet?.minor_unit_decimals)} · Due ${formatMinor(payInvoice ? Math.max(0, payInvoice.total_minor - payInvoice.paid_minor) : 0, outlet?.currency_symbol, outlet?.minor_unit_decimals)}`}
         submitLabel="Confirm Payment"
+        isSubmitDisabled={Boolean(payValidationError)}
         isSubmitting={payMutation.isPending}
         onSubmit={() => payMutation.mutate()}
       >
+        {payValidationError && (
+          <Banner status="warning" container="section" title={payValidationError} />
+        )}
         {tenders.map((row, idx) => (
           <Card key={idx} variant="muted" padding={3} elevation="none" width="100%">
             <VStack gap={2} width="100%">
               <Grid columns={{ minWidth: 130, max: 3, repeat: 'fit' }} gap={2} width="100%">
                 <Selector
                   label="Method"
-                  options={
-                    outlet?.payment_methods?.length
-                      ? outlet.payment_methods
-                          .filter((m) => m.is_active)
-                          .map((m) => ({ value: m.code, label: m.name }))
-                      : [
-                          { value: 'CASH', label: 'Cash' },
-                          { value: 'UPI', label: 'UPI' },
-                          { value: 'CARD', label: 'Card' },
-                        ]
-                  }
+                  options={activePaymentMethods.map((m) => ({ value: m.code, label: m.name }))}
                   value={row.tender_type}
                   onChange={(v) =>
                     setTenders((prev) =>
@@ -1428,7 +1691,13 @@ export function OrdersBillingPage({
           onClick={() =>
             setTenders((prev) => [
               ...prev,
-              { tender_type: 'UPI', amountMajor: '0', tipMajor: '0', psp_ref: '', customer_id: '' },
+              {
+                tender_type: activePaymentMethods[1]?.code ?? activePaymentMethods[0]?.code ?? 'CASH',
+                amountMajor: '0',
+                tipMajor: '0',
+                psp_ref: '',
+                customer_id: '',
+              },
             ])
           }
         />
@@ -1467,7 +1736,10 @@ export function OrdersBillingPage({
 
       <FormDialog
         isOpen={Boolean(compTarget)}
-        onClose={() => setCompTarget(null)}
+        onClose={() => {
+          setCompTarget(null);
+          setManagerPin('');
+        }}
         title={`Complimentary: ${compTarget?.name ?? ''}`}
         submitLabel="Confirm"
         isSubmitting={compMutation.isPending}
@@ -1479,7 +1751,10 @@ export function OrdersBillingPage({
 
       <FormDialog
         isOpen={isCancelOpen}
-        onClose={() => setIsCancelOpen(false)}
+        onClose={() => {
+          setIsCancelOpen(false);
+          setManagerPin('');
+        }}
         title="Cancel Entire Order"
         submitLabel="Cancel Order"
         submitVariant="destructive"
@@ -1492,17 +1767,24 @@ export function OrdersBillingPage({
 
       <FormDialog
         isOpen={Boolean(refundInvoice)}
-        onClose={() => setRefundInvoice(null)}
+        onClose={() => {
+          setRefundInvoice(null);
+          setManagerPin('');
+        }}
         title={`Refund ${refundInvoice?.invoice_number ?? ''}`}
         submitLabel="Issue Refund"
         submitVariant="destructive"
+        isSubmitDisabled={Boolean(refundValidationError)}
         isSubmitting={refundMutation.isPending}
         onSubmit={() => refundMutation.mutate()}
       >
+        {refundValidationError && (
+          <Banner status="warning" container="section" title={refundValidationError} />
+        )}
         <TextInput label="Refund Amount" value={refundAmountMajor} onChange={setRefundAmountMajor} width="100%" />
         <Selector
           label="Refund Method"
-          options={['CASH', 'UPI', 'CARD'].map((t) => ({ value: t, label: t }))}
+          options={activePaymentMethods.map((m) => ({ value: m.code, label: m.name }))}
           value={refundTender}
           onChange={setRefundTender}
           width="100%"

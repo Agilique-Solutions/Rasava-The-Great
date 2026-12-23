@@ -333,6 +333,8 @@ export interface AppliedChargeView {
   name: string;
   amount_minor: number;
   tax_minor: number;
+  invoiced_amount_minor?: number;
+  invoiced_tax_minor?: number;
 }
 
 export interface OrderItemView {
@@ -361,6 +363,7 @@ export interface OrderInvoiceSummary {
   doc_type: string;
   invoice_number: string;
   split_label: string | null;
+  split_group_id?: string | null;
   taxable_minor: number;
   tax_total_minor: number;
   round_off_minor: number;
@@ -396,10 +399,24 @@ export interface OrderDetailView {
   invoices: OrderInvoiceSummary[];
   applied_charges: AppliedChargeView[];
   preview_subtotal_minor: number;
+  preview_discount_minor?: number;
   preview_tax_minor: number;
   preview_charges_minor: number;
+  preview_round_off_minor?: number;
   preview_total_minor: number;
   preview_tax_breakdown: TaxComponentAmount[];
+  invoiced_total_minor?: number;
+  paid_total_minor?: number;
+  unpaid_invoices_due_minor?: number;
+  balance_due_minor?: number;
+}
+
+export interface SettleOrderResponse {
+  order_id: string;
+  order_status: string;
+  settled_invoice_ids: string[];
+  primary_invoice_id: string | null;
+  total_settled_minor: number;
 }
 
 export interface InvoiceReceiptLineDto {
@@ -416,6 +433,7 @@ export interface InvoiceReceiptDto {
   invoice_id: string | null;
   invoice_number: string;
   doc_type: string;
+  split_label?: string | null;
   invoice_date: string;
   issued_at: string;
   supply_type: string;
@@ -435,6 +453,7 @@ export interface InvoiceReceiptDto {
   round_off_minor: number;
   total_minor: number;
   paid_minor: number;
+  tendered_minor?: number;
   reprint_count: number;
   header_text: string;
   footer_text: string;
@@ -713,6 +732,9 @@ export interface RasavaElectronBridge {
   onMdnsUpdated: (cb: (hubs: DiscoveredHub[]) => void) => () => void;
   getWindowState: () => Promise<ElectronWindowState>;
   toggleFullscreen: () => Promise<boolean>;
+  minimizeWindow?: () => Promise<void>;
+  toggleMaximizeWindow?: () => Promise<boolean>;
+  closeWindow?: () => Promise<void>;
   setKeepAwake: (enabled: boolean) => Promise<boolean>;
   notify: (args: { title: string; body: string }) => Promise<{ ok: boolean }>;
   sendRawEscPos: (args: {

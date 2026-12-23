@@ -1,8 +1,10 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Badge } from '@astryxdesign/core/Badge';
 import { Button } from '@astryxdesign/core/Button';
 import { Center } from '@astryxdesign/core/Center';
 import { ClickableCard } from '@astryxdesign/core/ClickableCard';
+import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
 import { Drawer } from '@astryxdesign/core/Drawer';
 import type { DropdownMenuOption } from '@astryxdesign/core/DropdownMenu';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
@@ -39,16 +41,22 @@ import {
   SlidersHorizontal,
   Star,
 } from 'lucide-react';
-import { useDashboardToolbar } from '@/components/dashboard/DashboardToolbarContext';
 import { CancelKotItemDialog, type CancelItemTarget } from '@/components/pos/CancelKotItemDialog';
+import { WorkspaceHeader } from '@/components/ui/WorkspaceHeader';
 import { ItemCustomizeDialog } from '@/components/pos/ItemCustomizeDialog';
 import { ItemDetailsDialog } from '@/components/pos/ItemDetailsDialog';
 import { OrderBillingPanel } from '@/components/pos/OrderBillingPanel';
 import { SettlePaymentDialog } from '@/components/pos/SettlePaymentDialog';
 import { DietaryIcon } from '@/components/ui/DietaryIcon';
 import { rasavaApi } from '@/lib/api';
-import { formatMinor } from '@/lib/permissions';
-import { getChannelLabel } from '@/lib/presenters';
+import { formatMinor, hasPermission } from '@/lib/permissions';
+import {
+  getChannelLabel,
+  isCancelledInvoiceStatus,
+  isVoidKotStatus,
+  normalizeTableStatus,
+} from '@/lib/presenters';
+import { estimateUnbilledWithStaged } from '@/lib/pricing';
 import { formatReceiptToHtml, printHtmlOrPopup } from '@/lib/print';
 import type {
   CartLine,
@@ -66,6 +74,7 @@ function invalidateFloorAndOrders(queryClient: ReturnType<typeof useQueryClient>
   void queryClient.invalidateQueries({ queryKey: ['tables'] });
   void queryClient.invalidateQueries({ queryKey: ['orders'] });
   void queryClient.invalidateQueries({ queryKey: ['kots'] });
+  void queryClient.invalidateQueries({ queryKey: ['customers'] });
 }
 
 function parseShortCodeCommand(raw: string): { code: string; qty: number; error?: string } {
@@ -154,7 +163,7 @@ const PosMenuItemCard = memo(function PosMenuItemCard({
       isDisabled={!item.is_available}
       onClick={() => onSelectCard(item)}
     >
-      <VStack gap={1.5} width="100%" height="100%" justify="between">
+      <VStack gap={1} width="100%" height="100%" justify="between">
         <VStack gap={0.5} width="100%">
           <HStack justify="between" vAlign="center" width="100%" gap={1}>
             <HStack gap={1.5} vAlign="center">
@@ -183,6 +192,8 @@ const PosMenuItemCard = memo(function PosMenuItemCard({
                 label={`${item.name} options`}
                 size="sm"
                 variant="ghost"
+                placement="below"
+                alignment="end"
               />
             </HStack>
           </HStack>
@@ -193,7 +204,13 @@ const PosMenuItemCard = memo(function PosMenuItemCard({
         </VStack>
 
         <HStack justify="between" vAlign="center" width="100%" gap={1.5}>
-          <Text type="body" weight="bold" size="sm" hasTabularNumbers>
+          <Text
+            type="body"
+            weight="bold"
+            size="sm"
+            hasTabularNumbers
+            style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+          >
             {formattedPrice}
           </Text>
 
@@ -206,7 +223,7 @@ const PosMenuItemCard = memo(function PosMenuItemCard({
               gap={0}
               vAlign="center"
               style={{
-                borderRadius: 'var(--radius-sm)',
+                borderRadius: 'var(--radius-element)',
                 border: '1px solid var(--color-border)',
                 flexShrink: 0,
               }}
@@ -298,9 +315,19 @@ export function PosCartWorkspace({
   const [draftGuestName, setDraftGuestName] = useState('');
   const [draftGuestPhone, setDraftGuestPhone] = useState('');
   const [draftDeliveryAddress, setDraftDeliveryAddress] = useState('');
+  const [draftCustomerId, setDraftCustomerId] = useState<string | null>(null);
   const [draftChargeIds, setDraftChargeIds] = useState<string[]>([]);
+  const lastSyncedOrderRef = useRef<string | null>(null);
+  const canReopenOrder = hasPermission(session, 'pos.reopen');
+  const canInvoiceOrder = hasPermission(session, 'pos.settle');
+  const canCancelInvoice =
+    hasPermission(session, 'pos.void_item') ||
+    hasPermission(session, 'pos.reopen');
   const [isCompactViewport, setIsCompactViewport] = useState(false);
   const [isCartDrawerOpen, setIsCartDrawerOpen] = useState(false);
+  const [isTablePickerOpen, setIsTablePickerOpen] = useState(false);
+  const desktopContainerRef = useRef<HTMLDivElement | null>(null);
+  const [containerWidth, setContainerWidth] = useState(0);
 
   const [favoriteIds, setFavoriteIds] = useState<Set<string>>(() => {
     try {
@@ -323,8 +350,23 @@ export function PosCartWorkspace({
   const [cancelTarget, setCancelTarget] = useState<CancelItemTarget | null>(null);
   const [cancelError, setCancelError] = useState<string | null>(null);
 
-  const categoriesResizable = useResizable({ defaultSize: 196, minSize: 150, maxSize: 260 });
-  const billingResizable = useResizable({ defaultSize: 410, minSize: 320, maxSize: 540 });
+  const categoriesMaxSize =
+    containerWidth > 0
+      ? Math.min(280, Math.max(150, Math.floor((containerWidth - 320) * 0.35)))
+      : 280;
+  const billingMaxSize =
+    containerWidth > 0 ? Math.min(560, Math.max(320, containerWidth - 150 - 320)) : 560;
+
+  const categoriesResizable = useResizable({
+    defaultSize: 196,
+    minSize: 150,
+    maxSize: categoriesMaxSize,
+  });
+  const billingResizable = useResizable({
+    defaultSize: 410,
+    minSize: 320,
+    maxSize: billingMaxSize,
+  });
 
   useEffect(() => {
     const mq = window.matchMedia('(max-width: 1023px)');
@@ -336,6 +378,20 @@ export function PosCartWorkspace({
     mq.addEventListener('change', sync);
     return () => mq.removeEventListener('change', sync);
   }, []);
+
+  useEffect(() => {
+    if (isCompactViewport) return;
+    const el = desktopContainerRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    setContainerWidth(el.clientWidth);
+    const observer = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        setContainerWidth(Math.round(entry.contentRect.width));
+      }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [isCompactViewport]);
 
   const activeOrders = useMemo(
     () => orders.filter((o) => !['CLOSED', 'CANCELLED'].includes(o.status)),
@@ -368,6 +424,8 @@ export function PosCartWorkspace({
     setDraftGuestName('');
     setDraftGuestPhone('');
     setDraftDeliveryAddress('');
+    setDraftCustomerId(null);
+    lastSyncedOrderRef.current = null;
     onConsumeNewOrderRequest();
   }, [onConsumeNewOrderRequest, onSelectOrderId, pendingNewOrderRequest]);
 
@@ -383,15 +441,14 @@ export function PosCartWorkspace({
   });
 
   useEffect(() => {
-    if (orderDetail) {
-      setDraftGuestName(orderDetail.guest_name ?? '');
-      setDraftGuestPhone(orderDetail.guest_phone ?? '');
-      setDraftDeliveryAddress(orderDetail.delivery_address ?? '');
-      if (orderDetail.notes && !stagedNotes[cartKey]) {
-        onChangeStagedNote(cartKey, orderDetail.notes);
+    if (!effectiveOrderId) {
+      if (lastSyncedOrderRef.current !== null) {
+        setDraftGuestName('');
+        setDraftGuestPhone('');
+        setDraftDeliveryAddress('');
+        setDraftCustomerId(null);
+        lastSyncedOrderRef.current = null;
       }
-      setDraftChargeIds(orderDetail.applied_charges.map((c) => c.charge_id));
-    } else if (!effectiveOrderId) {
       const defaults = (outlet?.additional_charges ?? [])
         .filter(
           (c) =>
@@ -401,6 +458,21 @@ export function PosCartWorkspace({
         )
         .map((c) => c.id);
       setDraftChargeIds(defaults);
+      return;
+    }
+
+    if (orderDetail && orderDetail.id === effectiveOrderId) {
+      setDraftChargeIds(orderDetail.applied_charges.map((c) => c.charge_id));
+      if (lastSyncedOrderRef.current !== orderDetail.id) {
+        setDraftGuestName(orderDetail.guest_name ?? '');
+        setDraftGuestPhone(orderDetail.guest_phone ?? '');
+        setDraftDeliveryAddress(orderDetail.delivery_address ?? '');
+        setDraftCustomerId(orderDetail.customer_id ?? null);
+        if (orderDetail.notes && !stagedNotes[cartKey]) {
+          onChangeStagedNote(cartKey, orderDetail.notes);
+        }
+        lastSyncedOrderRef.current = orderDetail.id;
+      }
     }
   }, [
     cartKey,
@@ -589,13 +661,14 @@ export function PosCartWorkspace({
         const created = await rasavaApi.createOrder(serverUrl, session.token, {
           channel: draftChannel,
           created_via: 'POS_ELECTRON',
+          customer_id: draftCustomerId,
           guest_name: draftGuestName.trim() || null,
           guest_phone: draftGuestPhone.trim() || null,
           delivery_address: requiresAddress ? draftDeliveryAddress.trim() || null : null,
           notes: kotNote.trim() || null,
           charge_ids: draftChargeIds,
         });
-        targetOrderId = created.id;
+        targetOrderId = created.order_id;
       }
       onMigrateDraftCart(targetOrderId);
       onSelectOrderId(targetOrderId);
@@ -629,6 +702,7 @@ export function PosCartWorkspace({
     cart,
     draftChannel,
     draftChargeIds,
+    draftCustomerId,
     draftDeliveryAddress,
     draftGuestName,
     draftGuestPhone,
@@ -664,6 +738,7 @@ export function PosCartWorkspace({
       setDraftGuestName('');
       setDraftGuestPhone('');
       setDraftDeliveryAddress('');
+      setDraftCustomerId(null);
       toast({
         body: requiresAddress ? 'Delivery COD order placed!' : 'Pay Later order placed!',
       });
@@ -673,23 +748,37 @@ export function PosCartWorkspace({
 
   const reopenMutation = useMutation({
     mutationFn: async () => {
-      if (!linkedTable?.id) throw new Error('No table selected to reopen.');
-      return rasavaApi.reopenTable(serverUrl, session.token, linkedTable.id, {
-        expected_version: linkedTable.version,
-      });
+      if (requiresTable && linkedTable?.id) {
+        return rasavaApi.reopenTable(serverUrl, session.token, linkedTable.id, {
+          expected_version: linkedTable.version,
+        });
+      }
+      if (effectiveOrderId) {
+        return rasavaApi.reopenOrder(serverUrl, session.token, effectiveOrderId, {
+          expected_version: orderDetail?.version,
+        });
+      }
+      throw new Error('No billed order selected to reopen.');
     },
     onSuccess: () => {
       invalidateFloorAndOrders(queryClient);
       void queryClient.invalidateQueries({ queryKey: ['orders', 'detail'] });
-      toast({ body: 'Table reopened for additional items.' });
+      toast({ body: 'Order reopened for additional items.' });
     },
-    onError: (err) => toast({ body: err instanceof Error ? err.message : 'Unable to reopen table' }),
+    onError: (err) => toast({ body: err instanceof Error ? err.message : 'Unable to reopen order' }),
   });
 
   const generateBillMutation = useMutation({
     mutationFn: async () => {
       const targetOrderId = await ensureOrderAndFireStaged();
+      const freshDetail = await rasavaApi.getOrderDetail(
+        serverUrl,
+        session.token,
+        targetOrderId
+      );
       const docType = outlet?.tax_enabled === false ? 'BILL_OF_SUPPLY' : 'TAX_INVOICE';
+      const unbilledDiscount =
+        freshDetail.preview_discount_minor ?? freshDetail.discount_minor ?? 0;
       const inv = await rasavaApi.createInvoice(
         serverUrl,
         session.token,
@@ -697,7 +786,8 @@ export function PosCartWorkspace({
         {
           doc_type: docType,
           supply_type: 'B2C',
-          bill_discount_minor: orderDetail?.discount_minor ?? 0,
+          bill_discount_minor: unbilledDiscount,
+          expected_order_version: freshDetail.version,
         },
         crypto.randomUUID()
       );
@@ -712,12 +802,12 @@ export function PosCartWorkspace({
       } catch {
         // ignore print dialog failures
       }
-      if (requiresTable && linkedTable?.id) {
+      if (requiresTable && linkedTable?.id && canReopenOrder) {
         toast({
           body: `Bill ${inv.invoice_number} generated`,
           endContent: (
             <Button
-              label="Undo (Reopen)"
+              label="Undo"
               variant="ghost"
               size="sm"
               onClick={() => reopenMutation.mutate()}
@@ -729,84 +819,112 @@ export function PosCartWorkspace({
       }
     },
     onError: (err) =>
-      toast({ body: err instanceof Error ? err.message : 'Unable to generate bill' }),
+      toast({ type: 'error', body: err instanceof Error ? err.message : 'Unable to generate bill' }),
+  });
+
+  const cancelInvoiceMutation = useMutation({
+    mutationFn: (invoiceId: string) =>
+      rasavaApi.cancelInvoice(serverUrl, session.token, invoiceId, {
+        reason: 'Cancelled from POS cart',
+        expected_order_version: orderDetail?.version,
+      }),
+    onSuccess: (res) => {
+      invalidateFloorAndOrders(queryClient);
+      void queryClient.invalidateQueries({ queryKey: ['orders', 'detail'] });
+      const count = res.cancelled_invoice_ids.length;
+      toast({
+        body: `Cancelled ${count} unpaid ${count === 1 ? 'bill' : 'bills'}. Items returned to unbilled order.`,
+      });
+    },
+    onError: (err) =>
+      toast({
+        type: 'error',
+        body: err instanceof Error ? err.message : 'Unable to cancel unpaid bill',
+      }),
   });
 
   const settleMutation = useMutation({
     mutationFn: async (payload: {
+      customer_id?: string | null;
       tenders: Array<{
         tender_type: string;
         amount_minor: number;
+        tendered_minor?: number;
         tip_minor: number;
         psp_ref?: string;
+        customer_id?: string | null;
       }>;
     }) => {
       const targetOrderId = await ensureOrderAndFireStaged();
-      const freshDetail = await rasavaApi.getOrderDetail(serverUrl, session.token, targetOrderId);
-      const openInv = freshDetail.invoices.find(
-        (i) =>
-          i.doc_type !== 'CREDIT_NOTE' &&
-          i.status !== 'VOIDED' &&
-          i.total_minor - i.paid_minor > 0
+      let freshDetail = await rasavaApi.getOrderDetail(
+        serverUrl,
+        session.token,
+        targetOrderId
       );
-      let invoiceId = openInv?.id;
-      if (!invoiceId) {
-        const docType = outlet?.tax_enabled === false ? 'BILL_OF_SUPPLY' : 'TAX_INVOICE';
-        const createdInv = await rasavaApi.createInvoice(
-          serverUrl,
-          session.token,
-          targetOrderId,
-          {
-            doc_type: docType,
-            supply_type: 'B2C',
-            bill_discount_minor: freshDetail.discount_minor ?? 0,
-            expected_order_version: freshDetail.version,
-          },
-          crypto.randomUUID()
-        );
-        invoiceId = createdInv.invoice_id;
+      const custId = payload.customer_id ?? freshDetail.customer_id ?? draftCustomerId ?? null;
+      if (custId && custId !== freshDetail.customer_id) {
+        await rasavaApi.updateOrderGuest(serverUrl, session.token, targetOrderId, {
+          customer_id: custId,
+          guest_name: draftGuestName.trim() || freshDetail.guest_name,
+          guest_phone: draftGuestPhone.trim() || freshDetail.guest_phone,
+          delivery_address: requiresAddress
+            ? draftDeliveryAddress.trim() || freshDetail.delivery_address
+            : freshDetail.delivery_address,
+          notes: kotNote.trim() || freshDetail.notes,
+          expected_version: freshDetail.version,
+        });
+        freshDetail = await rasavaApi.getOrderDetail(serverUrl, session.token, targetOrderId);
       }
-
-      await rasavaApi.recordPayments(serverUrl, session.token, invoiceId, {
+      const docType = outlet?.tax_enabled === false ? 'BILL_OF_SUPPLY' : 'TAX_INVOICE';
+      const unbilledDiscount =
+        freshDetail.preview_discount_minor ?? freshDetail.discount_minor ?? 0;
+      const result = await rasavaApi.settleOrder(serverUrl, session.token, targetOrderId, {
         tenders: payload.tenders.map((t) => ({
           ...t,
           idempotency_key: crypto.randomUUID(),
-          customer_id: freshDetail.customer_id ?? null,
+          customer_id: t.customer_id ?? custId,
         })),
+        doc_type: docType,
+        supply_type: 'B2C',
+        bill_discount_minor: unbilledDiscount,
+        expected_order_version: freshDetail.version,
       });
-
-      if (requiresTable && freshDetail.table_id) {
-        await rasavaApi
-          .vacateTable(serverUrl, session.token, freshDetail.table_id)
-          .catch(() => undefined);
-      }
-      return { invoiceId };
+      return result;
     },
-    onSuccess: async ({ invoiceId }) => {
+    onSuccess: async (result) => {
       setIsSettleOpen(false);
       setIsCartDrawerOpen(false);
       setSettleError(null);
       invalidateFloorAndOrders(queryClient);
       void queryClient.invalidateQueries({ queryKey: ['orders', 'detail'] });
-      try {
-        const receipt = await rasavaApi.getInvoiceReceipt(serverUrl, session.token, invoiceId);
-        await printHtmlOrPopup(formatReceiptToHtml(receipt), `Receipt ${receipt.invoice_number}`);
-      } catch {
-        // ignore print errors
+      if (result.primary_invoice_id) {
+        try {
+          const receipt = await rasavaApi.getInvoiceReceipt(
+            serverUrl,
+            session.token,
+            result.primary_invoice_id
+          );
+          await printHtmlOrPopup(formatReceiptToHtml(receipt), `Receipt ${receipt.invoice_number}`);
+        } catch {
+          // ignore print errors
+        }
       }
       toast({ body: 'Payment settled successfully' });
-      onSelectOrderId(null);
-      setDraftGuestName('');
-      setDraftGuestPhone('');
-      setDraftDeliveryAddress('');
-      if (requiresTable) {
-        onNavigateTables();
+      if (result.order_status === 'CLOSED') {
+        onSelectOrderId(null);
+        setDraftGuestName('');
+        setDraftGuestPhone('');
+        setDraftDeliveryAddress('');
+        setDraftCustomerId(null);
+        if (requiresTable) {
+          onNavigateTables();
+        }
       }
     },
     onError: (err) => {
       const msg = err instanceof Error ? err.message : 'Unable to settle payment';
       setSettleError(msg);
-      toast({ body: msg });
+      toast({ type: 'error', body: msg });
     },
   });
 
@@ -827,6 +945,7 @@ export function PosCartWorkspace({
   const guestSaveMutation = useMutation({
     mutationFn: () =>
       rasavaApi.updateOrderGuest(serverUrl, session.token, effectiveOrderId!, {
+        customer_id: draftCustomerId,
         guest_name: draftGuestName.trim() || null,
         guest_phone: draftGuestPhone.trim() || null,
         delivery_address: requiresAddress ? draftDeliveryAddress.trim() || null : null,
@@ -924,37 +1043,69 @@ export function PosCartWorkspace({
     return acc + (resolveItemPrice(c.item) + modsDelta) * c.qty;
   }, 0);
 
-  const printableInvoice = useMemo(
+  const activeInvoices = useMemo(
     () =>
-      (orderDetail?.invoices ?? []).find(
-        (i) => i.doc_type !== 'CREDIT_NOTE' && i.status !== 'VOIDED'
-      ) ?? null,
+      (orderDetail?.invoices ?? []).filter(
+        (i) => i.doc_type !== 'CREDIT_NOTE' && !isCancelledInvoiceStatus(i.status)
+      ),
     [orderDetail?.invoices]
+  );
+
+  const printableInvoice = useMemo(
+    () => activeInvoices[activeInvoices.length - 1] ?? null,
+    [activeInvoices]
+  );
+
+  const handlePrintInvoiceById = useCallback(
+    async (invoiceId: string) => {
+      try {
+        const receipt = await rasavaApi.getInvoiceReceipt(serverUrl, session.token, invoiceId);
+        await printHtmlOrPopup(formatReceiptToHtml(receipt), `Bill ${receipt.invoice_number}`);
+      } catch (err) {
+        toast({ body: err instanceof Error ? err.message : 'Unable to print bill' });
+      }
+    },
+    [serverUrl, session.token, toast]
   );
 
   const handlePrintExistingBill = useCallback(async () => {
     if (!printableInvoice) return;
-    try {
-      const receipt = await rasavaApi.getInvoiceReceipt(
-        serverUrl,
-        session.token,
-        printableInvoice.id
-      );
-      await printHtmlOrPopup(formatReceiptToHtml(receipt), `Bill ${receipt.invoice_number}`);
-    } catch (err) {
-      toast({ body: err instanceof Error ? err.message : 'Unable to print bill' });
-    }
-  }, [printableInvoice, serverUrl, session.token, toast]);
+    await handlePrintInvoiceById(printableInvoice.id);
+  }, [handlePrintInvoiceById, printableInvoice]);
+
+  const unbilledEstimate = useMemo(
+    () =>
+      estimateUnbilledWithStaged({
+        outlet,
+        orderDetail: orderDetail ?? undefined,
+        stagedCart: cart,
+        menuItems: menu,
+        channel: activeChannelCode,
+        selectedChargeIds: draftChargeIds,
+      }),
+    [activeChannelCode, cart, draftChargeIds, menu, orderDetail, outlet]
+  );
 
   const hasFiredItems = Boolean(
-    orderDetail?.items.some((i) => i.kot_status !== 'VOIDED' && i.qty_thousandths > 0)
+    orderDetail?.items.some((i) => !isVoidKotStatus(i.kot_status) && i.qty_thousandths > 0)
   );
   const totalOrderQty =
     cart.reduce((s, c) => s + c.qty, 0) +
     (orderDetail?.items ?? [])
-      .filter((i) => i.kot_status !== 'VOIDED')
+      .filter((i) => !isVoidKotStatus(i.kot_status))
       .reduce((s, i) => s + i.qty_thousandths / 1000, 0);
-  const grandTotalMinor = (orderDetail?.preview_total_minor ?? 0) + stagedTotalMinor;
+  const unpaidInvoicesDueMinor = orderDetail?.unpaid_invoices_due_minor ?? 0;
+  const grandTotalMinor = unpaidInvoicesDueMinor + unbilledEstimate.unbilledTotalMinor;
+  const orderGrossTotalWithPaidMinor =
+    (orderDetail?.invoiced_total_minor ?? 0) + unbilledEstimate.unbilledTotalMinor;
+
+  const isAnyPosActionBusy =
+    fireMutation.isPending ||
+    generateBillMutation.isPending ||
+    settleMutation.isPending ||
+    placeUnpaidMutation.isPending ||
+    reopenMutation.isPending ||
+    cancelInvoiceMutation.isPending;
 
   // Keyboard shortcuts matching Rusty OrderPunchView: F2 / '/', F8, F9, F10
   useEffect(() => {
@@ -974,7 +1125,7 @@ export function PosCartWorkspace({
         return;
       }
       if (e.key === 'F8') {
-        if (cart.length > 0 && !isBilledLocked && !fireMutation.isPending) {
+        if (cart.length > 0 && !isBilledLocked && !isAnyPosActionBusy) {
           e.preventDefault();
           fireMutation.mutate();
         }
@@ -983,9 +1134,10 @@ export function PosCartWorkspace({
       if (e.key === 'F9') {
         if (
           requiresTable &&
+          canInvoiceOrder &&
           (hasFiredItems || cart.length > 0) &&
           !isBilledLocked &&
-          !generateBillMutation.isPending
+          !isAnyPosActionBusy
         ) {
           e.preventDefault();
           generateBillMutation.mutate();
@@ -993,7 +1145,11 @@ export function PosCartWorkspace({
         return;
       }
       if (e.key === 'F10') {
-        if (hasFiredItems || cart.length > 0) {
+        if (
+          !isSettleOpen &&
+          !isAnyPosActionBusy &&
+          (hasFiredItems || cart.length > 0 || unpaidInvoicesDueMinor > 0)
+        ) {
           e.preventDefault();
           setSettleError(null);
           setIsSettleOpen(true);
@@ -1003,35 +1159,53 @@ export function PosCartWorkspace({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    canInvoiceOrder,
     cart.length,
     fireMutation,
     generateBillMutation,
     hasFiredItems,
+    isAnyPosActionBusy,
     isBilledLocked,
+    isSettleOpen,
     requiresTable,
+    unpaidInvoicesDueMinor,
   ]);
 
   const channelLabel = activeChannelConfig?.label ?? getChannelLabel(activeChannelCode);
-  const toolbarTitle = selectedOrder
-    ? `${selectedOrder.table_code ? `Table ${selectedOrder.table_code}` : channelLabel} · ${selectedOrder.order_number}`
-    : linkedTable
-      ? `${channelLabel} · Table ${linkedTable.table_code}`
+  const toolbarTitle = requiresTable
+    ? linkedTable
+      ? `${channelLabel} · ${linkedTable.table_code}`
+      : `${channelLabel} Order`
+    : selectedOrder
+      ? `${channelLabel} · ${selectedOrder.order_number}`
       : `${channelLabel} Order`;
 
-  useDashboardToolbar({
-    label: toolbarTitle,
-    title: toolbarTitle,
-    endContent: (
+  const posHeaderEnd =
+    !selectedOrder &&
+    (switchableChannels.length > 1 ||
+      (requiresTable && selectableTables.length > 0) ||
+      activeOrders.length > 0) ? (
       <HStack gap={2} vAlign="center">
-        {!selectedOrder && switchableChannels.length > 1 && (
+        {switchableChannels.length > 1 && (
           <Selector
             label="Order Channel"
             isLabelHidden
             size="sm"
-            width={145}
+            width={150}
             value={draftChannel}
             onChange={(val) => {
-              setDraftChannel(String(val));
+              const nextCode = String(val);
+              const nextCfg = (outlet?.channels ?? []).find((c) => c.code === nextCode);
+              const nextReqAddr = nextCfg ? nextCfg.requires_address : nextCode === 'DELIVERY';
+              if (!nextReqAddr) {
+                setDraftDeliveryAddress('');
+              }
+              if (nextCfg?.requires_table || nextCode === 'DINE_IN') {
+                setDraftChannel(nextCode);
+                setIsTablePickerOpen(true);
+                return;
+              }
+              setDraftChannel(nextCode);
               setDraftTableId('');
             }}
             options={switchableChannels.map((c) => ({
@@ -1040,12 +1214,12 @@ export function PosCartWorkspace({
             }))}
           />
         )}
-        {!selectedOrder && requiresTable && selectableTables.length > 0 && (
+        {requiresTable && selectableTables.length > 0 && (
           <Selector
             label="Dining Table"
             isLabelHidden
             size="sm"
-            width={165}
+            width={160}
             value={draftTableId}
             placeholder="Select table..."
             onChange={(val) => {
@@ -1063,28 +1237,29 @@ export function PosCartWorkspace({
             }))}
           />
         )}
-        <Selector
-          label="Active Order"
-          isLabelHidden
-          placeholder="New / Switch Open Order..."
-          size="sm"
-          width={220}
-          options={[
-            { value: '__new__', label: '+ New Draft Order' },
-            ...activeOrders.map((o) => ({
-              value: o.id,
-              label: `${o.order_number} · ${o.table_code ? `T-${o.table_code}` : getChannelLabel(o.channel)}`,
-            })),
-          ]}
-          value={effectiveOrderId ?? '__new__'}
-          onChange={(val) => onSelectOrderId(val === '__new__' ? null : String(val))}
-        />
+        {activeOrders.length > 0 && (
+          <Selector
+            label="Active Order"
+            isLabelHidden
+            placeholder="Resume Open Order..."
+            size="sm"
+            width={185}
+            options={[
+              { value: '__new__', label: '+ New Draft Order' },
+              ...activeOrders.map((o) => ({
+                value: o.id,
+                label: `${o.order_number} · ${o.table_code ? `T-${o.table_code}` : getChannelLabel(o.channel)}`,
+              })),
+            ]}
+            value={effectiveOrderId ?? '__new__'}
+            onChange={(val) => onSelectOrderId(val === '__new__' ? null : String(val))}
+          />
+        )}
       </HStack>
-    ),
-  });
+    ) : undefined;
 
   const searchInputs = (
-    <HStack gap={2} vAlign="center" width="100%" wrap="wrap">
+    <HStack gap={2} vAlign="center" width="100%">
       <StackItem size="fill" style={{ flex: 3 }}>
         <TextInput
           ref={searchInputRef}
@@ -1199,7 +1374,9 @@ export function PosCartWorkspace({
     isUpdatingCharges: chargesMutation.isPending,
     isBilledLocked,
     onReopenTable:
-      requiresTable && linkedTable?.id ? () => reopenMutation.mutate() : undefined,
+      canReopenOrder && (requiresTable ? Boolean(linkedTable?.id) : Boolean(effectiveOrderId))
+        ? () => reopenMutation.mutate()
+        : undefined,
     isReopening: reopenMutation.isPending,
     guestPhone: draftGuestPhone,
     onChangeGuestPhone: setDraftGuestPhone,
@@ -1207,6 +1384,7 @@ export function PosCartWorkspace({
     onChangeGuestName: setDraftGuestName,
     deliveryAddress: draftDeliveryAddress,
     onChangeDeliveryAddress: setDraftDeliveryAddress,
+    onSelectCustomer: (cust: CustomerDto | null) => setDraftCustomerId(cust?.id ?? null),
     kitchenNotes: kotNote,
     onChangeKitchenNotes: setKotNote,
     onSaveOrderDetails: effectiveOrderId ? () => guestSaveMutation.mutate() : undefined,
@@ -1247,176 +1425,199 @@ export function PosCartWorkspace({
       setIsSettleOpen(true);
     },
     isSettling: settleMutation.isPending,
-    onGenerateBill: requiresTable ? () => generateBillMutation.mutate() : undefined,
+    onGenerateBill:
+      requiresTable && canInvoiceOrder ? () => generateBillMutation.mutate() : undefined,
     isGeneratingBill: generateBillMutation.isPending,
     onPrintBill: printableInvoice ? () => void handlePrintExistingBill() : undefined,
     hasPrintableInvoice: Boolean(printableInvoice),
+    onPrintInvoice: (invoiceId: string) => void handlePrintInvoiceById(invoiceId),
+    onCancelInvoice: canCancelInvoice ? (invoiceId: string) => cancelInvoiceMutation.mutate(invoiceId) : undefined,
+    cancellingInvoiceId: cancelInvoiceMutation.isPending ? cancelInvoiceMutation.variables ?? null : null,
+    canCancelInvoice,
+    unbilledSubtotalMinor: unbilledEstimate.subtotalMinor,
+    unbilledDiscountMinor: unbilledEstimate.discountMinor,
+    unbilledChargesMinor: unbilledEstimate.chargesMinor,
+    unbilledTaxMinor: unbilledEstimate.taxMinor,
+    unbilledRoundOffMinor: unbilledEstimate.roundOffMinor,
+    unbilledTaxBreakdown: unbilledEstimate.taxBreakdown,
+    payableTotalMinor: grandTotalMinor,
     onPlaceUnpaidOrder: !requiresTable ? () => placeUnpaidMutation.mutate() : undefined,
     isPlacingUnpaid: placeUnpaidMutation.isPending,
   };
 
   return (
     <>
-      {isCompactViewport ? (
-        <>
-          <Layout
-            height="fill"
-            defaultHasDividers
-            header={
-              <LayoutHeader padding={3} hasDivider>
-                <VStack gap={2} width="100%">
-                  {searchInputs}
-                  <TabList
-                    aria-label="Menu categories"
-                    value={selectedCategory}
-                    onChange={setSelectedCategory}
-                    size="sm"
-                    overflow="scroll"
-                    hasDivider={false}
-                  >
-                    {catalogCategories.map((cat) => (
-                      <Tab key={cat.id} value={cat.id} label={cat.name} />
-                    ))}
-                  </TabList>
-                </VStack>
-              </LayoutHeader>
-            }
-            content={menuGridContent}
-            footer={
-              <LayoutFooter padding={3} hasDivider>
-                <HStack justify="between" vAlign="center" width="100%" gap={3}>
-                  <VStack gap={0}>
-                    <Text type="supporting" color="secondary" size="xsm" hasTabularNumbers>
-                      {totalOrderQty === 0
-                        ? requiresTable
-                          ? 'No items in KOT'
-                          : 'No items in cart'
-                        : `${totalOrderQty} ${totalOrderQty === 1 ? 'item' : 'items'}`}
-                    </Text>
-                    <Text type="body" weight="bold" size="base" hasTabularNumbers>
-                      {formatMinor(
-                        grandTotalMinor,
-                        outlet?.currency_symbol,
-                        outlet?.minor_unit_decimals
-                      )}
-                    </Text>
-                  </VStack>
-                  <Button
-                    label={
-                      requiresTable
-                        ? totalOrderQty > 0
-                          ? `View Bill (${totalOrderQty})`
-                          : 'View Bill'
-                        : totalOrderQty > 0
-                          ? `View Cart (${totalOrderQty})`
-                          : 'View Cart'
-                    }
-                    variant="primary"
-                    size="md"
-                    icon={<Icon icon={ShoppingBag} size="sm" />}
-                    onClick={() => setIsCartDrawerOpen(true)}
-                  />
-                </HStack>
-              </LayoutFooter>
-            }
-          />
-
-          <Drawer
-            isOpen={isCartDrawerOpen}
-            onOpenChange={setIsCartDrawerOpen}
-            side="end"
-            width={440}
-            padding={0}
-            label="Order Cart"
-          >
-            <OrderBillingPanel
-              {...billingPanelProps}
-              onClose={() => setIsCartDrawerOpen(false)}
-            />
-          </Drawer>
-        </>
-      ) : (
-        <Layout
-          height="fill"
-          defaultHasDividers
-          start={
-            <>
-              <LayoutPanel
-                resizable={{ ...categoriesResizable.props }}
-                hasDivider={false}
-                isScrollable
-                padding={3}
-                role="navigation"
-                label="Menu categories"
-              >
-                <VStack width="100%">
-                  <List
-                    density="compact"
-                    edge="padded"
-                    header={
-                      <Text type="label" size="sm" color="secondary" weight="semibold">
-                        CATEGORIES
-                      </Text>
-                    }
-                  >
-                    {catalogCategories.map((cat) => {
-                      const isSelected = selectedCategory === cat.id;
-                      return (
-                        <ListItem
-                          key={cat.id}
-                          itemKey={cat.id}
-                          isSelected={isSelected}
-                          style={
-                            isSelected ? { backgroundColor: 'var(--color-neutral)' } : undefined
-                          }
-                          onClick={() => setSelectedCategory(cat.id)}
+      <Layout
+        height="fill"
+        header={<WorkspaceHeader title={toolbarTitle} endContent={posHeaderEnd} />}
+        content={
+          <LayoutContent padding={0} isScrollable={false}>
+            {isCompactViewport ? (
+              <>
+                <Layout
+                  height="fill"
+                  defaultHasDividers
+                  header={
+                    <LayoutHeader padding={3} hasDivider>
+                      <VStack gap={2} width="100%">
+                        {searchInputs}
+                        <TabList
+                          aria-label="Menu categories"
+                          value={selectedCategory}
+                          onChange={setSelectedCategory}
+                          size="sm"
+                          overflow="scroll"
+                          hasDivider={false}
+                        >
+                          {catalogCategories.map((cat) => (
+                            <Tab key={cat.id} value={cat.id} label={cat.name} />
+                          ))}
+                        </TabList>
+                      </VStack>
+                    </LayoutHeader>
+                  }
+                  content={menuGridContent}
+                  footer={
+                    <LayoutFooter padding={3} hasDivider>
+                      <HStack justify="between" vAlign="center" width="100%" gap={3}>
+                        <VStack gap={0}>
+                          <Text type="supporting" color="secondary" size="xsm" hasTabularNumbers>
+                            {totalOrderQty === 0
+                              ? requiresTable
+                                ? 'No items in KOT'
+                                : 'No items in cart'
+                              : `${totalOrderQty} ${totalOrderQty === 1 ? 'item' : 'items'}`}
+                          </Text>
+                          <Text type="body" weight="bold" size="base" hasTabularNumbers>
+                            {formatMinor(
+                              grandTotalMinor,
+                              outlet?.currency_symbol,
+                              outlet?.minor_unit_decimals
+                            )}
+                          </Text>
+                        </VStack>
+                        <Button
                           label={
-                            <Text
-                              type="body"
-                              size="base"
-                              weight={isSelected ? 'semibold' : 'medium'}
-                              maxLines={1}
-                            >
-                              {cat.name}
+                            requiresTable
+                              ? totalOrderQty > 0
+                                ? `View Bill (${totalOrderQty})`
+                                : 'View Bill'
+                              : totalOrderQty > 0
+                                ? `View Cart (${totalOrderQty})`
+                                : 'View Cart'
+                          }
+                          variant="primary"
+                          size="md"
+                          icon={<Icon icon={ShoppingBag} size="sm" />}
+                          onClick={() => setIsCartDrawerOpen(true)}
+                        />
+                      </HStack>
+                    </LayoutFooter>
+                  }
+                />
+
+                <Drawer
+                  isOpen={isCartDrawerOpen}
+                  onOpenChange={setIsCartDrawerOpen}
+                  side="end"
+                  width={440}
+                  padding={0}
+                  label="Order Cart"
+                >
+                  <OrderBillingPanel
+                    {...billingPanelProps}
+                    onClose={() => setIsCartDrawerOpen(false)}
+                  />
+                </Drawer>
+              </>
+            ) : (
+              <Layout
+                ref={desktopContainerRef}
+                height="fill"
+                defaultHasDividers
+                start={
+                  <>
+                    <LayoutPanel
+                      resizable={{ ...categoriesResizable.props }}
+                      hasDivider={false}
+                      isScrollable
+                      padding={3}
+                      role="navigation"
+                      label="Menu categories"
+                    >
+                      <VStack width="100%">
+                        <List
+                          density="compact"
+                          edge="padded"
+                          header={
+                            <Text type="label" size="sm" color="secondary" weight="semibold">
+                              CATEGORIES
                             </Text>
                           }
-                        />
-                      );
-                    })}
-                  </List>
-                </VStack>
-              </LayoutPanel>
-              <ResizeHandle resizable={categoriesResizable} hasDivider>
-                {null}
-              </ResizeHandle>
-            </>
-          }
-          content={
-            <LayoutContent padding={0} isScrollable={false}>
-              <Layout
-                height="fill"
-                header={
-                  <LayoutHeader padding={3} hasDivider>
-                    {searchInputs}
-                  </LayoutHeader>
+                        >
+                          {catalogCategories.map((cat) => {
+                            const isSelected = selectedCategory === cat.id;
+                            return (
+                              <ListItem
+                                key={cat.id}
+                                itemKey={cat.id}
+                                isSelected={isSelected}
+                                style={
+                                  isSelected
+                                    ? { backgroundColor: 'var(--color-neutral)' }
+                                    : undefined
+                                }
+                                onClick={() => setSelectedCategory(cat.id)}
+                                label={
+                                  <Text
+                                    type="body"
+                                    size="base"
+                                    weight={isSelected ? 'semibold' : 'medium'}
+                                    maxLines={1}
+                                  >
+                                    {cat.name}
+                                  </Text>
+                                }
+                              />
+                            );
+                          })}
+                        </List>
+                      </VStack>
+                    </LayoutPanel>
+                    <ResizeHandle resizable={categoriesResizable} hasDivider>
+                      {null}
+                    </ResizeHandle>
+                  </>
                 }
-                content={menuGridContent}
+                content={
+                  <LayoutContent padding={0} isScrollable={false}>
+                    <Layout
+                      height="fill"
+                      header={
+                        <LayoutHeader padding={3} hasDivider>
+                          {searchInputs}
+                        </LayoutHeader>
+                      }
+                      content={menuGridContent}
+                    />
+                  </LayoutContent>
+                }
+                end={
+                  <>
+                    <ResizeHandle resizable={billingResizable} isReversed hasDivider>
+                      {null}
+                    </ResizeHandle>
+                    <OrderBillingPanel
+                      {...billingPanelProps}
+                      resizable={{ ...billingResizable.props }}
+                    />
+                  </>
+                }
               />
-            </LayoutContent>
-          }
-          end={
-            <>
-              <ResizeHandle resizable={billingResizable} isReversed hasDivider>
-                {null}
-              </ResizeHandle>
-              <OrderBillingPanel
-                {...billingPanelProps}
-                resizable={{ ...billingResizable.props }}
-              />
-            </>
-          }
-        />
-      )}
+            )}
+          </LayoutContent>
+        }
+      />
 
       <ItemCustomizeDialog
         item={modTargetItem}
@@ -1493,17 +1694,41 @@ export function PosCartWorkspace({
         }}
         orderLabel={toolbarTitle}
         outlet={outlet}
-        subtotalMinor={(orderDetail?.preview_subtotal_minor ?? 0) + stagedTotalMinor}
-        chargesMinor={orderDetail?.preview_charges_minor ?? 0}
-        discountMinor={orderDetail?.discount_minor ?? 0}
-        taxBreakdown={orderDetail?.preview_tax_breakdown ?? []}
-        grandTotalMinor={grandTotalMinor}
-        alreadyPaidMinor={selectedOrder?.paid_minor ?? 0}
+        subtotalMinor={
+          unbilledEstimate.unbilledTotalMinor === 0 && activeInvoices.length > 0
+            ? activeInvoices.reduce((s, inv) => s + inv.taxable_minor, 0)
+            : unbilledEstimate.subtotalMinor + unbilledEstimate.stagedSubtotalMinor
+        }
+        chargesMinor={
+          unbilledEstimate.unbilledTotalMinor === 0 && activeInvoices.length > 0
+            ? 0
+            : unbilledEstimate.chargesMinor
+        }
+        discountMinor={
+          unbilledEstimate.unbilledTotalMinor === 0 && activeInvoices.length > 0
+            ? 0
+            : unbilledEstimate.discountMinor
+        }
+        roundOffMinor={
+          unbilledEstimate.unbilledTotalMinor === 0 && activeInvoices.length > 0
+            ? activeInvoices.reduce((s, inv) => s + inv.round_off_minor, 0)
+            : unbilledEstimate.roundOffMinor
+        }
+        taxBreakdown={
+          unbilledEstimate.unbilledTotalMinor === 0 && activeInvoices.length > 0
+            ? activeInvoices.flatMap((inv) => inv.tax_breakdown ?? [])
+            : unbilledEstimate.taxBreakdown
+        }
+        grandTotalMinor={orderGrossTotalWithPaidMinor}
+        alreadyPaidMinor={orderDetail?.paid_total_minor ?? 0}
         hasStagedItems={cart.length > 0}
         guestPhone={draftGuestPhone}
         onChangeGuestPhone={setDraftGuestPhone}
         guestName={draftGuestName}
         onChangeGuestName={setDraftGuestName}
+        customers={customers}
+        selectedCustomerId={draftCustomerId}
+        onSelectCustomerId={setDraftCustomerId}
         paymentMethods={outlet?.payment_methods ?? []}
         isSettling={settleMutation.isPending}
         errorMessage={settleError}
@@ -1523,6 +1748,96 @@ export function PosCartWorkspace({
         }}
         onConfirm={(payload) => voidFiredItemMutation.mutate(payload)}
       />
+
+      <Dialog
+        isOpen={isTablePickerOpen}
+        onOpenChange={setIsTablePickerOpen}
+        purpose="form"
+        width={520}
+      >
+        <Layout
+          header={
+            <DialogHeader
+              title="Select Dining Table"
+              subtitle="Choose a table to start or resume a dine-in order"
+              onOpenChange={setIsTablePickerOpen}
+              hasDivider
+            />
+          }
+          content={
+            <LayoutContent padding={4} isScrollable>
+              {selectableTables.length === 0 ? (
+                <EmptyState
+                  title="No tables configured"
+                  description="Add tables from the Dining Tables view."
+                  isCompact
+                />
+              ) : (
+                <Grid columns={{ minWidth: 130, repeat: 'fill' }} gap={2} width="100%">
+                  {selectableTables.map((t) => {
+                    const normStatus = normalizeTableStatus(t.status);
+                    return (
+                      <ClickableCard
+                        key={t.id}
+                        label={
+                          t.active_order_number
+                            ? `Resume table ${t.table_code} (${t.active_order_number})`
+                            : `Start dine-in order at ${t.table_code}`
+                        }
+                        padding={3}
+                        onClick={() => {
+                          setIsTablePickerOpen(false);
+                          if (t.active_order_id) {
+                            onSelectOrderId(t.active_order_id);
+                          } else {
+                            setDraftTableId(t.id);
+                          }
+                        }}
+                      >
+                        <VStack gap={1} width="100%">
+                          <HStack justify="between" vAlign="center" width="100%">
+                            <Text type="body" weight="semibold" size="sm">
+                              {t.table_code}
+                            </Text>
+                            <Badge
+                              label={normStatus === 'vacant' ? 'Vacant' : t.status}
+                              variant={normStatus === 'vacant' ? 'success' : 'warning'}
+                            />
+                          </HStack>
+                          <Text type="supporting" size="xsm" color="secondary" maxLines={1}>
+                            {t.zone_name} · {t.capacity} seats
+                          </Text>
+                        </VStack>
+                      </ClickableCard>
+                    );
+                  })}
+                </Grid>
+              )}
+            </LayoutContent>
+          }
+          footer={
+            <LayoutFooter padding={3} hasDivider>
+              <HStack justify="between" width="100%">
+                <Button
+                  label="Open Floor Plan"
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
+                    setIsTablePickerOpen(false);
+                    onNavigateTables();
+                  }}
+                />
+                <Button
+                  label="Cancel"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setIsTablePickerOpen(false)}
+                />
+              </HStack>
+            </LayoutFooter>
+          }
+        />
+      </Dialog>
     </>
   );
 }

@@ -7,14 +7,14 @@ import { Center } from '@astryxdesign/core/Center';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { Grid } from '@astryxdesign/core/Grid';
 import { Icon } from '@astryxdesign/core/Icon';
-import { HStack, LayoutContent, VStack } from '@astryxdesign/core/Layout';
+import { HStack, Layout, LayoutContent, VStack } from '@astryxdesign/core/Layout';
 import { pixel, proportional, Table } from '@astryxdesign/core/Table';
 import { Tab, TabList } from '@astryxdesign/core/TabList';
 import { Heading, Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { BarChart3, Download, RefreshCw } from 'lucide-react';
 import { useToast } from '@astryxdesign/core/Toast';
-import { useDashboardToolbar } from '@/components/dashboard/DashboardToolbarContext';
+import { WorkspaceHeader } from '@/components/ui/WorkspaceHeader';
 import { rasavaApi } from '@/lib/api';
 import { formatMinor } from '@/lib/permissions';
 import type { LoginResponse, OutletSettingsDto } from '@/lib/types';
@@ -128,49 +128,6 @@ export function ReportsPage({
       toast({ body: `Exported report to ${saved.filePath}` });
     }
   };
-
-  useDashboardToolbar({
-    label: 'Reports & Analytics',
-    title: 'Reports & Analytics',
-    endContent: (
-      <HStack gap={2} vAlign="center">
-        <TextInput
-          label="From date"
-          isLabelHidden
-          placeholder="From YYYY-MM-DD"
-          value={fromDate}
-          onChange={setFromDate}
-          size="sm"
-          width={145}
-        />
-        <TextInput
-          label="To date"
-          isLabelHidden
-          placeholder="To YYYY-MM-DD"
-          value={toDate}
-          onChange={setToDate}
-          size="sm"
-          width={145}
-        />
-        <Button
-          label="Refresh"
-          variant="secondary"
-          size="sm"
-          icon={<Icon icon={RefreshCw} size="sm" />}
-          onClick={refreshActive}
-        />
-        {window.rasavaElectron && (
-          <Button
-            label="Export CSV"
-            variant="primary"
-            size="sm"
-            icon={<Icon icon={Download} size="sm" />}
-            onClick={() => void handleExportCsv()}
-          />
-        )}
-      </HStack>
-    ),
-  });
 
   const channelColumns = useMemo(
     () => [
@@ -386,7 +343,53 @@ export function ReportsPage({
   );
 
   return (
-    <LayoutContent padding={6} isScrollable>
+    <Layout
+      height="fill"
+      header={
+        <WorkspaceHeader
+          title="Reports & Analytics"
+          endContent={
+            <HStack gap={2} vAlign="center">
+              <TextInput
+                label="From date"
+                isLabelHidden
+                placeholder="From YYYY-MM-DD"
+                value={fromDate}
+                onChange={setFromDate}
+                size="sm"
+                width={145}
+              />
+              <TextInput
+                label="To date"
+                isLabelHidden
+                placeholder="To YYYY-MM-DD"
+                value={toDate}
+                onChange={setToDate}
+                size="sm"
+                width={145}
+              />
+              <Button
+                label="Refresh"
+                variant="secondary"
+                size="sm"
+                icon={<Icon icon={RefreshCw} size="sm" />}
+                onClick={refreshActive}
+              />
+              {window.rasavaElectron && (
+                <Button
+                  label="Export CSV"
+                  variant="primary"
+                  size="sm"
+                  icon={<Icon icon={Download} size="sm" />}
+                  onClick={() => void handleExportCsv()}
+                />
+              )}
+            </HStack>
+          }
+        />
+      }
+      content={
+        <LayoutContent padding={6} isScrollable>
       <VStack gap={5} width="100%">
         <TabList
           aria-label="Analytics report tabs"
@@ -525,5 +528,7 @@ export function ReportsPage({
         )}
       </VStack>
     </LayoutContent>
+      }
+    />
   );
 }

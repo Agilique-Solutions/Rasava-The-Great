@@ -425,10 +425,16 @@ export const rasavaApi = {
       token,
       body,
     }),
-  vacateTable: (serverUrl: string, token: string, tableId: string) =>
+  vacateTable: (
+    serverUrl: string,
+    token: string,
+    tableId: string,
+    body?: { expected_version?: number }
+  ) =>
     apiRequest<{ status: string }>(serverUrl, `/tables/${tableId}/vacate`, {
       method: 'POST',
       token,
+      body,
     }),
 
   // Menu catalog & categories
@@ -502,7 +508,7 @@ export const rasavaApi = {
       notes?: string | null;
       charge_ids?: string[];
     }
-  ) => apiRequest<OrderDetailView>(serverUrl, '/orders', { method: 'POST', token, body }),
+  ) => apiRequest<{ order_id: string; order_number: string }>(serverUrl, '/orders', { method: 'POST', token, body }),
   updateOrderGuest: (
     serverUrl: string,
     token: string,
@@ -618,11 +624,49 @@ export const rasavaApi = {
     orderId: string,
     body: { reason: string; manager_pin?: string; expected_version?: number }
   ) =>
-    apiRequest<OrderDetailView>(serverUrl, `/orders/${orderId}/cancel`, {
+    apiRequest<{ cancelled: boolean }>(serverUrl, `/orders/${orderId}/cancel`, {
       method: 'POST',
       token,
       body,
     }),
+  reopenOrder: (
+    serverUrl: string,
+    token: string,
+    orderId: string,
+    body: { override_pin?: string; expected_version?: number } = {}
+  ) =>
+    apiRequest<{ status: string }>(serverUrl, `/orders/${orderId}/reopen`, {
+      method: 'POST',
+      token,
+      body,
+    }),
+  settleOrder: (
+    serverUrl: string,
+    token: string,
+    orderId: string,
+    body: {
+      tenders: Array<{
+        tender_type: string;
+        amount_minor: number;
+        tendered_minor?: number;
+        tip_minor: number;
+        psp_ref?: string;
+        idempotency_key: string;
+        customer_id?: string | null;
+      }>;
+      doc_type?: InvoiceDocType;
+      supply_type?: SupplyType;
+      buyer_tax_id?: string | null;
+      tax_jurisdiction_code?: string | null;
+      bill_discount_minor?: number;
+      expected_order_version?: number;
+    }
+  ) =>
+    apiRequest<import('@/lib/types').SettleOrderResponse>(
+      serverUrl,
+      `/orders/${orderId}/settle`,
+      { method: 'POST', token, body }
+    ),
   createInvoice: (
     serverUrl: string,
     token: string,
@@ -701,6 +745,7 @@ export const rasavaApi = {
       tenders: Array<{
         tender_type: string;
         amount_minor: number;
+        tendered_minor?: number;
         tip_minor: number;
         psp_ref?: string;
         idempotency_key: string;
@@ -708,7 +753,7 @@ export const rasavaApi = {
       }>;
     }
   ) =>
-    apiRequest<{ paid_minor: number; status: string }>(
+    apiRequest<{ invoice_status: string }>(
       serverUrl,
       `/invoices/${invoiceId}/payments`,
       { method: 'POST', token, body }
@@ -717,7 +762,13 @@ export const rasavaApi = {
     serverUrl: string,
     token: string,
     invoiceId: string,
-    body: { amount_minor: number; tender_type: string; reason: string; manager_pin?: string }
+    body: {
+      amount_minor: number;
+      tender_type: string;
+      reason: string;
+      manager_pin?: string;
+      parent_payment_id?: string | null;
+    }
   ) =>
     apiRequest<{ refunded_minor: number; status: string }>(
       serverUrl,
@@ -729,13 +780,24 @@ export const rasavaApi = {
       method: 'POST',
       token,
     }),
+  cancelInvoice: (
+    serverUrl: string,
+    token: string,
+    invoiceId: string,
+    body: { reason?: string; manager_pin?: string; expected_order_version?: number } = {}
+  ) =>
+    apiRequest<{ cancelled_invoice_ids: string[] }>(
+      serverUrl,
+      `/invoices/${invoiceId}/cancel`,
+      { method: 'POST', token, body }
+    ),
   issueCreditNote: (
     serverUrl: string,
     token: string,
     invoiceId: string,
     idempotencyKey?: string
   ) =>
-    apiRequest<{ invoice_id?: string; invoice_number?: string }>(
+    apiRequest<{ credit_note_id?: string; invoice_number?: string }>(
       serverUrl,
       `/invoices/${invoiceId}/credit-note`,
       { method: 'POST', token, idempotencyKey }

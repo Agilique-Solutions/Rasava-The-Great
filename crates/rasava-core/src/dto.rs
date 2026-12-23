@@ -558,6 +558,11 @@ pub struct ReopenTableRequest {
     pub expected_version: Option<i64>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VacateTableRequest {
+    pub expected_version: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EditTablePartyRequest {
     pub pax: i64,
@@ -642,6 +647,10 @@ pub struct AppliedChargeView {
     pub name: String,
     pub amount_minor: i64,
     pub tax_minor: i64,
+    #[serde(default)]
+    pub invoiced_amount_minor: i64,
+    #[serde(default)]
+    pub invoiced_tax_minor: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -672,6 +681,8 @@ pub struct OrderInvoiceSummary {
     pub doc_type: String,
     pub invoice_number: String,
     pub split_label: Option<String>,
+    #[serde(default)]
+    pub split_group_id: Option<String>,
     pub taxable_minor: i64,
     pub tax_total_minor: i64,
     pub round_off_minor: i64,
@@ -722,6 +733,8 @@ pub struct InvoiceReceiptDto {
     pub invoice_id: Option<String>,
     pub invoice_number: String,
     pub doc_type: String,
+    #[serde(default)]
+    pub split_label: Option<String>,
     pub invoice_date: String,
     pub issued_at: String,
     pub supply_type: String,
@@ -741,6 +754,8 @@ pub struct InvoiceReceiptDto {
     pub round_off_minor: i64,
     pub total_minor: i64,
     pub paid_minor: i64,
+    #[serde(default)]
+    pub tendered_minor: i64,
     pub reprint_count: i64,
     pub header_text: String,
     pub footer_text: String,
@@ -775,10 +790,22 @@ pub struct OrderDetailView {
     pub invoices: Vec<OrderInvoiceSummary>,
     pub applied_charges: Vec<AppliedChargeView>,
     pub preview_subtotal_minor: i64,
+    #[serde(default)]
+    pub preview_discount_minor: i64,
     pub preview_tax_minor: i64,
     pub preview_charges_minor: i64,
+    #[serde(default)]
+    pub preview_round_off_minor: i64,
     pub preview_total_minor: i64,
     pub preview_tax_breakdown: Vec<TaxComponentAmount>,
+    #[serde(default)]
+    pub invoiced_total_minor: i64,
+    #[serde(default)]
+    pub paid_total_minor: i64,
+    #[serde(default)]
+    pub unpaid_invoices_due_minor: i64,
+    #[serde(default)]
+    pub balance_due_minor: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -944,6 +971,8 @@ pub struct BatchSplitInvoicesResponse {
 pub struct RecordPaymentRequest {
     pub tender_type: String,
     pub amount_minor: i64,
+    #[serde(default)]
+    pub tendered_minor: Option<i64>,
     pub tip_minor: i64,
     pub psp_ref: Option<String>,
     pub idempotency_key: String,
@@ -955,12 +984,48 @@ pub struct RecordPaymentsRequest {
     pub tenders: Vec<RecordPaymentRequest>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CancelInvoiceRequest {
+    pub reason: Option<String>,
+    pub manager_pin: Option<String>,
+    pub expected_order_version: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReopenOrderRequest {
+    pub override_pin: Option<String>,
+    pub expected_version: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettleOrderRequest {
+    #[serde(default)]
+    pub tenders: Vec<RecordPaymentRequest>,
+    pub doc_type: Option<InvoiceDocType>,
+    pub supply_type: Option<SupplyType>,
+    pub buyer_tax_id: Option<String>,
+    pub tax_jurisdiction_code: Option<String>,
+    pub bill_discount_minor: Option<i64>,
+    pub expected_order_version: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettleOrderResponse {
+    pub order_id: Uuid,
+    pub order_status: String,
+    pub settled_invoice_ids: Vec<Uuid>,
+    pub primary_invoice_id: Option<Uuid>,
+    pub total_settled_minor: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RefundInvoiceRequest {
     pub amount_minor: i64,
     pub tender_type: String,
     pub reason: String,
     pub manager_pin: Option<String>,
+    #[serde(default)]
+    pub parent_payment_id: Option<Uuid>,
 }
 
 // ---------------------------------------------------------------------------

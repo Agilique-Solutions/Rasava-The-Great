@@ -45,6 +45,10 @@ contextBridge.exposeInMainWorld('rasavaElectron', {
     keepAwake: boolean;
   }> => ipcRenderer.invoke('rasava:get-window-state'),
   toggleFullscreen: (): Promise<boolean> => ipcRenderer.invoke('rasava:toggle-fullscreen'),
+  minimizeWindow: (): Promise<void> => ipcRenderer.invoke('rasava:minimize-window'),
+  toggleMaximizeWindow: (): Promise<boolean> =>
+    ipcRenderer.invoke('rasava:toggle-maximize-window'),
+  closeWindow: (): Promise<void> => ipcRenderer.invoke('rasava:close-window'),
   setKeepAwake: (enabled: boolean): Promise<boolean> =>
     ipcRenderer.invoke('rasava:set-keep-awake', enabled),
   notify: (args: { title: string; body: string }): Promise<{ ok: boolean }> =>

@@ -316,9 +316,10 @@ CREATE TABLE IF NOT EXISTS order_items (
     tax_components_json  TEXT NOT NULL DEFAULT '[]',
     kitchen_station      TEXT NOT NULL,
     qty_thousandths      INTEGER NOT NULL CHECK (qty_thousandths >= 0),
-    invoiced_qty_th      INTEGER NOT NULL DEFAULT 0 CHECK (invoiced_qty_th >= 0),
+    invoiced_qty_th      INTEGER NOT NULL DEFAULT 0 CHECK (invoiced_qty_th >= 0 AND invoiced_qty_th <= qty_thousandths),
     unit_price_minor     INTEGER NOT NULL CHECK (unit_price_minor >= 0),
     discount_minor       INTEGER NOT NULL DEFAULT 0 CHECK (discount_minor >= 0),
+    invoiced_discount_minor INTEGER NOT NULL DEFAULT 0 CHECK (invoiced_discount_minor >= 0),
     is_complimentary     INTEGER NOT NULL DEFAULT 0 CHECK (is_complimentary IN (0, 1)),
     complimentary_reason TEXT,
     seat_number          INTEGER,
@@ -361,11 +362,13 @@ CREATE TABLE IF NOT EXISTS invoices (
     business_date         TEXT NOT NULL,
     invoice_date          TEXT NOT NULL,
     split_label           TEXT,
+    split_group_id        TEXT,
     supply_type           TEXT NOT NULL CHECK (supply_type IN ('B2C', 'B2B')),
     buyer_tax_id          TEXT,
     tax_jurisdiction_code TEXT NOT NULL,
     license_snap          TEXT NOT NULL,
     taxable_minor         INTEGER NOT NULL DEFAULT 0,
+    bill_discount_minor   INTEGER NOT NULL DEFAULT 0,
     tax_total_minor       INTEGER NOT NULL DEFAULT 0,
     tax_breakdown_json    TEXT NOT NULL DEFAULT '[]',
     round_off_minor       INTEGER NOT NULL DEFAULT 0,
@@ -379,13 +382,16 @@ CREATE TABLE IF NOT EXISTS invoices (
 CREATE TABLE IF NOT EXISTS invoice_lines (
     id                  TEXT PRIMARY KEY,
     invoice_id          TEXT NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
-    order_item_id       TEXT NOT NULL REFERENCES order_items(id),
+    line_kind           TEXT NOT NULL DEFAULT 'ITEM' CHECK (line_kind IN ('ITEM', 'CHARGE')),
+    order_item_id       TEXT REFERENCES order_items(id),
+    charge_id           TEXT,
     item_name_snap      TEXT NOT NULL,
     tax_code_snap       TEXT NOT NULL,
     tax_regime          TEXT NOT NULL,
     qty_thousandths     INTEGER NOT NULL,
     taxable_minor       INTEGER NOT NULL,
     tax_total_minor     INTEGER NOT NULL DEFAULT 0,
+    line_total_minor    INTEGER NOT NULL DEFAULT 0,
     tax_components_json TEXT NOT NULL DEFAULT '[]'
 );
 
@@ -406,6 +412,7 @@ CREATE TABLE IF NOT EXISTS payments (
     payment_kind      TEXT NOT NULL DEFAULT 'PAYMENT' CHECK (payment_kind IN ('PAYMENT', 'REFUND')),
     tender_type       TEXT NOT NULL,
     amount_minor      INTEGER NOT NULL CHECK (amount_minor > 0),
+    tendered_minor    INTEGER NOT NULL DEFAULT 0 CHECK (tendered_minor >= 0),
     tip_minor         INTEGER NOT NULL DEFAULT 0 CHECK (tip_minor >= 0),
     psp_ref           TEXT,
     customer_id       TEXT REFERENCES customers(id) ON DELETE SET NULL,
@@ -417,7 +424,7 @@ CREATE TABLE IF NOT EXISTS payments (
 
 CREATE TABLE IF NOT EXISTS print_jobs (
     id           TEXT PRIMARY KEY,
-    printer_id   TEXT NOT NULL REFERENCES printers(id),
+    printer_id   TEXT NOT NULL REFERENCES printers(id) ON DELETE CASCADE,
     job_kind     TEXT NOT NULL CHECK (job_kind IN ('KOT', 'CANCEL_KOT', 'BILL')),
     payload_json TEXT NOT NULL DEFAULT '{}',
     escpos_blob  BLOB NOT NULL,
@@ -466,7 +473,12 @@ CREATE INDEX IF NOT EXISTS idx_order_items_order_kot ON order_items(order_id, ko
 CREATE INDEX IF NOT EXISTS idx_kots_status_fired ON kots(kds_status, fired_at);
 CREATE INDEX IF NOT EXISTS idx_kots_order_id ON kots(order_id);
 CREATE INDEX IF NOT EXISTS idx_invoices_order_id ON invoices(order_id);
+CREATE INDEX IF NOT EXISTS idx_invoices_split_group ON invoices(split_group_id);
 CREATE INDEX IF NOT EXISTS idx_invoices_bdate ON invoices(business_date);
+CREATE INDEX IF NOT EXISTS idx_invoice_lines_inv ON invoice_lines(invoice_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_one_active_per_table
+    ON orders(table_id)
+    WHERE table_id IS NOT NULL AND status NOT IN ('CLOSED', 'CANCELLED');
 CREATE INDEX IF NOT EXISTS idx_invoice_tax_components_inv ON invoice_tax_components(invoice_id);
 CREATE INDEX IF NOT EXISTS idx_payments_invoice_id ON payments(invoice_id);
 CREATE INDEX IF NOT EXISTS idx_payments_bdate ON payments(business_date);
