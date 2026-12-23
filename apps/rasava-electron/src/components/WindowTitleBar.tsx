@@ -7,6 +7,7 @@ import { Section } from '@astryxdesign/core/Section';
 import { Text } from '@astryxdesign/core/Text';
 import { Copy, Minus, Square, X } from 'lucide-react';
 import { RasavaLogo } from '@/icons';
+import { ThemeToggleButton } from '@/lib/theme';
 
 export interface WindowTitleBarProps {
   surfaceMode?: 'transparent' | 'section';
@@ -61,32 +62,35 @@ export function WindowTitleBar({ surfaceMode = 'transparent' }: WindowTitleBarPr
           </Text>
         </HStack>
 
-        {!isFullScreen && (
-          <HStack gap={0.5} vAlign="center" className="rasava-titlebar-no-drag">
-            <IconButton
-              icon={<Icon icon={Minus} size="xsm" />}
-              label="Minimize window"
-              variant="ghost"
-              size="sm"
-              onClick={() => void bridge.minimizeWindow?.()}
-            />
-            <IconButton
-              icon={<Icon icon={isMaximized ? Copy : Square} size="xsm" />}
-              label={isMaximized ? 'Restore window' : 'Maximize window'}
-              variant="ghost"
-              size="sm"
-              onClick={() => void bridge.toggleMaximizeWindow?.()}
-            />
-            <IconButton
-              icon={<Icon icon={X} size="xsm" />}
-              label="Close window"
-              variant="ghost"
-              size="sm"
-              className="rasava-win-close-btn"
-              onClick={() => void bridge.closeWindow?.()}
-            />
-          </HStack>
-        )}
+        <HStack gap={0.5} vAlign="center" className="rasava-titlebar-no-drag">
+          <ThemeToggleButton size="sm" variant="ghost" />
+          {!isFullScreen && (
+            <>
+              <IconButton
+                icon={<Icon icon={Minus} size="xsm" />}
+                label="Minimize window"
+                variant="ghost"
+                size="sm"
+                onClick={() => void bridge.minimizeWindow?.()}
+              />
+              <IconButton
+                icon={<Icon icon={isMaximized ? Copy : Square} size="xsm" />}
+                label={isMaximized ? 'Restore window' : 'Maximize window'}
+                variant="ghost"
+                size="sm"
+                onClick={() => void bridge.toggleMaximizeWindow?.()}
+              />
+              <IconButton
+                icon={<Icon icon={X} size="xsm" />}
+                label="Close window"
+                variant="ghost"
+                size="sm"
+                className="rasava-win-close-btn"
+                onClick={() => void bridge.closeWindow?.()}
+              />
+            </>
+          )}
+        </HStack>
       </HStack>
     </Section>
   );

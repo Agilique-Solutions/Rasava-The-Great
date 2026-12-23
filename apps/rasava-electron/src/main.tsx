@@ -8,6 +8,7 @@ import { Theme } from '@astryxdesign/core/theme';
 import { LayerProvider } from '@astryxdesign/core/Layer';
 import { defaultThemeSlug, themes } from '@/astryx-themes';
 import { App } from '@/App';
+import { ThemeModeProvider, useThemeMode } from '@/lib/theme';
 import '@/styles.css';
 
 interface ErrorBoundaryState {
@@ -57,9 +58,10 @@ const queryClient = new QueryClient({
   },
 });
 
-ReactDOM.createRoot(document.getElementById('root')!).render(
-  <React.StrictMode>
-    <Theme theme={themes[defaultThemeSlug]} mode="light">
+function ThemedRoot() {
+  const { mode } = useThemeMode();
+  return (
+    <Theme theme={themes[defaultThemeSlug]} mode={mode}>
       <LayerProvider toast={{ position: 'topEnd', maxVisible: 3 }}>
         <AppErrorBoundary>
           <QueryClientProvider client={queryClient}>
@@ -68,5 +70,13 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
         </AppErrorBoundary>
       </LayerProvider>
     </Theme>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById('root')!).render(
+  <React.StrictMode>
+    <ThemeModeProvider>
+      <ThemedRoot />
+    </ThemeModeProvider>
   </React.StrictMode>
 );

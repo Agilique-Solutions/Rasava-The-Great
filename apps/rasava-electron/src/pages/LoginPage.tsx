@@ -17,6 +17,7 @@ import { TextInput } from '@astryxdesign/core/TextInput';
 import { CheckCircle2, KeyRound, RefreshCw, Server, WifiOff } from 'lucide-react';
 import { RasavaLogo } from '@/icons';
 import { rasavaApi } from '@/lib/api';
+import { ThemeToggleButton } from '@/lib/theme';
 import type { HealthResponse, LoginResponse, TerminalConfig } from '@/lib/types';
 
 const COVER_IMAGE_URL = './Rasava_Login_Image.png';
@@ -162,6 +163,7 @@ export function LoginPage({
                   icon={<Icon icon={Server} size="sm" />}
                   onClick={onOpenServerConfig}
                 />
+                {!window.rasavaElectron && <ThemeToggleButton size="sm" variant="ghost" />}
               </HStack>
             </HStack>
 

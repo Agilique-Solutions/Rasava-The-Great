@@ -38,16 +38,19 @@ import {
   Flame,
   KeyRound,
   LogOut,
+  Moon,
   Plus,
   Server,
   Settings,
   ShoppingBag,
+  Sun,
   Truck,
   Users,
   UtensilsCrossed,
 } from 'lucide-react';
 import { WindowTitleBar } from '@/components/WindowTitleBar';
 import { rasavaApi } from '@/lib/api';
+import { useThemeMode } from '@/lib/theme';
 import {
   hasAnyPermission,
   hasPermission,
@@ -162,6 +165,7 @@ function SideNavUserMenu({
 }) {
   const toast = useToast();
   const queryClient = useQueryClient();
+  const { mode, toggleMode } = useThemeMode();
   const renderMode = useSideNavRenderMode();
   const { isCollapsed } = useSideNavCollapse();
 
@@ -241,6 +245,11 @@ function SideNavUserMenu({
           icon={Server}
           label="Hub Connection"
           onClick={onOpenServerConfig}
+        />
+        <DropdownMenuItem
+          icon={mode === 'dark' ? Sun : Moon}
+          label={mode === 'dark' ? 'Light Mode' : 'Dark Mode'}
+          onClick={toggleMode}
         />
         {canOpenSettings && (
           <DropdownMenuItem
