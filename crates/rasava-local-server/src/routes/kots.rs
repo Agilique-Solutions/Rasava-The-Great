@@ -1,9 +1,10 @@
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::Json;
 use rasava_core::dto::{KdsTicketItemView, KdsTicketView, SelectedModifierSnap};
 use rasava_core::permissions::Permission;
 use rusqlite::Connection;
+use serde::Deserialize;
 
 use crate::auth::load_auth_session;
 use crate::db::DbError;
@@ -112,17 +113,27 @@ pub fn fetch_kots_for_query(
     Ok(out)
 }
 
+#[derive(Debug, Deserialize, Default)]
+pub struct ListKotsQuery {
+    pub status: Option<String>,
+}
+
 pub async fn list_kots(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<ListKotsQuery>,
 ) -> Result<Json<Vec<KdsTicketView>>, DbError> {
     let secret = state.jwt_secret.clone();
+    let active_only = !matches!(
+        query.status.as_deref().map(str::to_ascii_uppercase).as_deref(),
+        Some("ALL") | Some("SERVED")
+    );
     let list = state
         .db
         .read(move |conn| {
             let session = load_auth_session(conn, &headers, &secret)?;
             session.require(Permission::KdsManage)?;
-            fetch_kots_for_query(conn, None, true)
+            fetch_kots_for_query(conn, None, active_only)
         })
         .await?;
     Ok(Json(list))

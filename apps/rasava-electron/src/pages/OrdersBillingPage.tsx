@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Button } from '@astryxdesign/core/Button';
@@ -31,16 +31,22 @@ import {
   CreditCard,
   ExternalLink,
   Gift,
+  Pencil,
   Plus,
   Printer,
   Receipt,
   RefreshCw,
+  RotateCcw,
   Scissors,
   Search,
   SlidersHorizontal,
   Trash2,
 } from 'lucide-react';
 import { useDashboardToolbar } from '@/components/dashboard/DashboardToolbarContext';
+import {
+  CancelKotItemDialog,
+  type CancelItemTarget,
+} from '@/components/pos/CancelKotItemDialog';
 import { FormDialog, ManagerPinInput } from '@/components/ui/FormDialog';
 import { SidePane } from '@/components/ui/SidePane';
 import { TablePagination } from '@/components/ui/TablePagination';
@@ -51,6 +57,7 @@ import {
   getOrderStatusDisplay,
   getPaymentStatusDisplay,
 } from '@/lib/presenters';
+import { formatReceiptToHtml, printHtmlOrPopup } from '@/lib/print';
 import type {
   BatchSplitMode,
   CustomerDto,
@@ -74,52 +81,6 @@ function invalidateBillingQueries(queryClient: ReturnType<typeof useQueryClient>
   void queryClient.invalidateQueries({ queryKey: ['tables'] });
   void queryClient.invalidateQueries({ queryKey: ['kots'] });
   void queryClient.invalidateQueries({ queryKey: ['customers'] });
-}
-
-function receiptToHtml(r: InvoiceReceiptDto): string {
-  const esc = (s: string) =>
-    s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  const scale = 10 ** (r.minor_unit_decimals || 2);
-  const fmt = (m: number) => `${r.currency_symbol}${(m / scale).toFixed(r.minor_unit_decimals || 2)}`;
-  const linesHtml = r.lines
-    .map(
-      (l) =>
-        `<tr><td>${esc(l.item_name)} x${(l.qty_thousandths / 1000).toFixed(0)}</td><td style="text-align:right">${esc(fmt(l.taxable_minor + l.tax_total_minor))}</td></tr>`
-    )
-    .join('');
-  const taxHtml = r.show_tax_breakdown
-    ? r.tax_breakdown
-        .map(
-          (t) =>
-            `<tr><td>${esc(t.name)} (${(t.rate_bps / 100).toFixed(2)}%)</td><td style="text-align:right">${esc(fmt(t.amount_minor))}</td></tr>`
-        )
-        .join('')
-    : '';
-  return `<!doctype html><html><body style="font-family:monospace;font-size:12px;width:280px;margin:0 auto">
-    <div style="text-align:center">
-      <strong>${esc(r.outlet_name)}</strong><br/>
-      ${r.header_text ? `${esc(r.header_text)}<br/>` : ''}
-      ${r.tax_id ? `${esc(r.tax_id)}<br/>` : ''}
-      ${r.license_no ? `${esc(r.license_label)}: ${esc(r.license_no)}<br/>` : ''}
-    </div>
-    <hr/>
-    <div>${esc(r.doc_type)}: <strong>${esc(r.invoice_number)}</strong></div>
-    <div>Order: ${esc(r.order_number)} ${r.table_code ? `(${esc(r.table_code)})` : ''} · ${esc(r.channel)}</div>
-    <div>Date: ${esc(r.invoice_date)} · ${esc(r.supply_type)}</div>
-    ${r.buyer_tax_id ? `<div>Buyer Tax ID: ${esc(r.buyer_tax_id)}</div>` : ''}
-    <hr/>
-    <table style="width:100%">${linesHtml}</table>
-    <hr/>
-    <table style="width:100%">
-      <tr><td>Taxable</td><td style="text-align:right">${esc(fmt(r.taxable_minor))}</td></tr>
-      ${taxHtml}
-      <tr><td>Round Off</td><td style="text-align:right">${esc(fmt(r.round_off_minor))}</td></tr>
-      <tr><td><strong>TOTAL</strong></td><td style="text-align:right"><strong>${esc(fmt(r.total_minor))}</strong></td></tr>
-      <tr><td>Paid</td><td style="text-align:right">${esc(fmt(r.paid_minor))}</td></tr>
-    </table>
-    <hr/>
-    <div style="text-align:center">${esc(r.footer_text || 'Thank you!')}</div>
-  </body></html>`;
 }
 
 export function OrdersBillingPage({
@@ -160,10 +121,15 @@ export function OrdersBillingPage({
   const [discountInput, setDiscountInput] = useState('');
 
   // Item & order action dialogs
-  const [voidTarget, setVoidTarget] = useState<OrderItemView | null>(null);
-  const [voidQty, setVoidQty] = useState<number>(1);
-  const [voidReason, setVoidReason] = useState('');
+  const [voidTarget, setVoidTarget] = useState<CancelItemTarget | null>(null);
+  const [voidError, setVoidError] = useState<string | null>(null);
   const [managerPin, setManagerPin] = useState('');
+
+  const [isGuestEditOpen, setIsGuestEditOpen] = useState(false);
+  const [guestNameEdit, setGuestNameEdit] = useState('');
+  const [guestPhoneEdit, setGuestPhoneEdit] = useState('');
+  const [guestAddrEdit, setGuestAddrEdit] = useState('');
+  const [guestNotesEdit, setGuestNotesEdit] = useState('');
 
   const [compTarget, setCompTarget] = useState<OrderItemView | null>(null);
   const [compReason, setCompReason] = useState('');
@@ -363,22 +329,60 @@ export function OrdersBillingPage({
   });
 
   const voidMutation = useMutation({
-    mutationFn: () =>
-      rasavaApi.voidItem(serverUrl, session.token, detail!.id, {
-        order_item_id: voidTarget!.id,
-        qty_thousandths: Math.round(voidQty * 1000),
-        void_reason: voidReason.trim() || 'Guest changed mind',
-        manager_pin: managerPin.trim() || undefined,
-        expected_version: detail!.version,
+    mutationFn: ({
+      cancelQty,
+      reason,
+      managerPin: pin,
+    }: {
+      cancelQty: number;
+      reason: string;
+      managerPin?: string;
+    }) =>
+      rasavaApi.voidItem(serverUrl, session.token, voidTarget!.orderId, {
+        order_item_id: voidTarget!.orderItemId,
+        qty_thousandths: Math.round(cancelQty * 1000),
+        void_reason: reason,
+        manager_pin: pin,
+        expected_version: voidTarget!.expectedVersion,
       }),
     onSuccess: () => {
       invalidateBillingQueries(queryClient);
       setVoidTarget(null);
-      setVoidReason('');
-      setManagerPin('');
+      setVoidError(null);
       toast({ body: 'Item voided' });
     },
-    onError: (err) => toast({ body: err instanceof Error ? err.message : 'Void failed' }),
+    onError: (err) => setVoidError(err instanceof Error ? err.message : 'Void failed'),
+  });
+
+  const reopenTableMutation = useMutation({
+    mutationFn: (tableId: string) =>
+      rasavaApi.reopenTable(serverUrl, session.token, tableId, {}),
+    onSuccess: () => {
+      invalidateBillingQueries(queryClient);
+      toast({ body: 'Table reopened for ordering' });
+    },
+    onError: (err) =>
+      toast({ type: 'error', body: err instanceof Error ? err.message : 'Reopen failed' }),
+  });
+
+  const updateGuestMutation = useMutation({
+    mutationFn: () =>
+      rasavaApi.updateOrderGuest(serverUrl, session.token, detail!.id, {
+        pax: detail!.pax,
+        guest_name: guestNameEdit.trim() || null,
+        guest_phone: guestPhoneEdit.trim() || null,
+        delivery_address: guestAddrEdit.trim() || null,
+        customer_id: detail!.customer_id,
+        notes: guestNotesEdit.trim() || null,
+        expected_version: detail!.version,
+      }),
+    onSuccess: () => {
+      invalidateBillingQueries(queryClient);
+      setIsGuestEditOpen(false);
+      toast({ body: 'Guest & order notes updated' });
+    },
+    onError: (err) =>
+      toast({ type: 'error', body: err instanceof Error ? err.message : 'Update failed' }),
   });
 
   const compMutation = useMutation({
@@ -588,12 +592,10 @@ export function OrdersBillingPage({
     if (!receiptData?.invoice_id) return;
     try {
       await rasavaApi.reprintInvoice(serverUrl, session.token, receiptData.invoice_id);
-      if (window.rasavaElectron) {
-        await window.rasavaElectron.printHtml({
-          html: receiptToHtml(receiptData),
-          silent: false,
-        });
-      }
+      await printHtmlOrPopup(
+        formatReceiptToHtml(receiptData),
+        receiptData.invoice_number
+      );
       invalidateBillingQueries(queryClient);
       toast({ body: 'Receipt sent to printer' });
     } catch (err) {
@@ -853,15 +855,44 @@ export function OrdersBillingPage({
                   />
                 )}
               </HStack>
-              {detail.status !== 'CANCELLED' && detail.status !== 'CLOSED' && (
-                <Button
-                  label="Cancel Order"
-                  variant="destructive"
-                  size="sm"
-                  icon={<Icon icon={Ban} size="sm" />}
-                  onClick={() => setIsCancelOpen(true)}
-                />
-              )}
+              <HStack gap={2} vAlign="center" wrap="wrap">
+                {detail.table_id &&
+                  detail.status === 'BILLED' &&
+                  hasPermission(session, 'pos.reopen') && (
+                    <Button
+                      label="Reopen Table"
+                      variant="secondary"
+                      size="sm"
+                      icon={<Icon icon={RotateCcw} size="sm" />}
+                      isLoading={reopenTableMutation.isPending}
+                      onClick={() => reopenTableMutation.mutate(detail.table_id!)}
+                    />
+                  )}
+                {detail.status !== 'CANCELLED' && detail.status !== 'CLOSED' && (
+                  <>
+                    <Button
+                      label="Edit Guest / Note"
+                      variant="secondary"
+                      size="sm"
+                      icon={<Icon icon={Pencil} size="sm" />}
+                      onClick={() => {
+                        setGuestNameEdit(detail.guest_name ?? '');
+                        setGuestPhoneEdit(detail.guest_phone ?? '');
+                        setGuestAddrEdit(detail.delivery_address ?? '');
+                        setGuestNotesEdit(detail.notes ?? '');
+                        setIsGuestEditOpen(true);
+                      }}
+                    />
+                    <Button
+                      label="Cancel Order"
+                      variant="destructive"
+                      size="sm"
+                      icon={<Icon icon={Ban} size="sm" />}
+                      onClick={() => setIsCancelOpen(true)}
+                    />
+                  </>
+                )}
+              </HStack>
             </HStack>
 
             <Card variant="muted" padding={3} elevation="none" width="100%">
@@ -876,16 +907,32 @@ export function OrdersBillingPage({
                   return (
                     <HStack key={item.id} justify="between" vAlign="center" gap={2} wrap="wrap" width="100%">
                       <VStack gap={0.5} style={{ minWidth: 180, flex: 1 }}>
-                        <HStack gap={1.5} vAlign="center">
+                        <HStack gap={1.5} vAlign="center" wrap="wrap">
                           <Text type="body" size="sm" weight="semibold">
                             {qtyNum}x {item.name}
                           </Text>
+                          {!isVoided && (
+                            <Badge
+                              label={item.kot_status}
+                              variant={item.kot_status === 'SERVED' ? 'success' : 'neutral'}
+                            />
+                          )}
                           {item.is_complimentary && <Badge label="COMP" variant="success" />}
                           {isVoided && <Badge label="VOIDED" variant="error" />}
                           {remaining > 0 && !isVoided && (
                             <Badge label={`${remaining} unbilled`} variant="warning" />
                           )}
                         </HStack>
+                        {item.selected_modifiers.length > 0 && (
+                          <Text type="supporting" color="secondary" size="xsm">
+                            + {item.selected_modifiers.map((m) => m.option_name).join(', ')}
+                          </Text>
+                        )}
+                        {item.note && (
+                          <Text type="supporting" color="secondary" size="xsm">
+                            Note: {item.note}
+                          </Text>
+                        )}
                         <Text type="label" color="secondary">
                           {formatMinor(
                             item.unit_price_minor,
@@ -916,9 +963,15 @@ export function OrdersBillingPage({
                               size="sm"
                               icon={<Icon icon={Trash2} size="sm" />}
                               onClick={() => {
-                                setVoidTarget(item);
-                                setVoidQty(remaining);
-                                setVoidReason('');
+                                setVoidError(null);
+                                setVoidTarget({
+                                  orderId: detail.id,
+                                  orderItemId: item.id,
+                                  itemName: item.name,
+                                  maxQty: remaining,
+                                  kotStatus: item.kot_status,
+                                  expectedVersion: detail.version,
+                                });
                               }}
                             />
                           )}
@@ -1381,18 +1434,35 @@ export function OrdersBillingPage({
         />
       </FormDialog>
 
+      <CancelKotItemDialog
+        target={voidTarget}
+        reasons={outlet?.cancellation_reasons.map((r) => r.reason)}
+        isLoading={voidMutation.isPending}
+        errorMessage={voidError}
+        onClose={() => {
+          setVoidTarget(null);
+          setVoidError(null);
+        }}
+        onConfirm={(payload) => voidMutation.mutate(payload)}
+      />
+
       <FormDialog
-        isOpen={Boolean(voidTarget)}
-        onClose={() => setVoidTarget(null)}
-        title={`Void ${voidTarget?.name ?? ''}`}
-        submitLabel="Void Item"
-        submitVariant="destructive"
-        isSubmitting={voidMutation.isPending}
-        onSubmit={() => voidMutation.mutate()}
+        isOpen={isGuestEditOpen}
+        onClose={() => setIsGuestEditOpen(false)}
+        title="Edit Guest & Order Notes"
+        submitLabel="Save Changes"
+        isSubmitting={updateGuestMutation.isPending}
+        onSubmit={() => updateGuestMutation.mutate()}
       >
-        <NumberInput label="Qty to Void" value={voidQty} min={1} onChange={(v) => setVoidQty(v ?? 1)} width="100%" />
-        <TextInput label="Reason" value={voidReason} onChange={setVoidReason} width="100%" />
-        <ManagerPinInput value={managerPin} onChange={setManagerPin} />
+        <TextInput label="Guest Name" value={guestNameEdit} onChange={setGuestNameEdit} width="100%" />
+        <TextInput label="Guest Phone" value={guestPhoneEdit} onChange={setGuestPhoneEdit} width="100%" />
+        <TextInput
+          label="Delivery Address"
+          value={guestAddrEdit}
+          onChange={setGuestAddrEdit}
+          width="100%"
+        />
+        <TextInput label="Kitchen / Order Note" value={guestNotesEdit} onChange={setGuestNotesEdit} width="100%" />
       </FormDialog>
 
       <FormDialog

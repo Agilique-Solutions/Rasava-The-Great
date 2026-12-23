@@ -190,7 +190,13 @@ export function App() {
 
   const { data: kots = [] } = useQuery({
     queryKey: ['kots', serverUrl],
-    queryFn: () => rasavaApi.listKots(serverUrl, token),
+    queryFn: () => rasavaApi.listKots(serverUrl, token, 'ALL'),
+    enabled: isAuthenticated,
+  });
+
+  const { data: customers = [] } = useQuery({
+    queryKey: ['customers', serverUrl],
+    queryFn: () => rasavaApi.listCustomers(serverUrl, token),
     enabled: isAuthenticated,
   });
 
@@ -390,6 +396,8 @@ export function App() {
               serverUrl={serverUrl}
               session={session}
               outlet={outlet}
+              tables={tables}
+              customers={customers}
               selectedOrderId={selectedOrderId}
               onSelectOrderId={(id) => setSelectedOrderId(id)}
               orders={orders}
@@ -401,10 +409,7 @@ export function App() {
               onMigrateDraftCart={handleMigrateDraftCart}
               pendingNewOrderRequest={pendingNewOrderRequest}
               onConsumeNewOrderRequest={() => setPendingNewOrderRequest(null)}
-              onNavigateOrderBilling={(orderId) => {
-                setSelectedOrderId(orderId);
-                setActiveRoute('orders');
-              }}
+              onNavigateTables={() => setActiveRoute('tables')}
             />
           )}
           {activeRoute === 'kots' && (

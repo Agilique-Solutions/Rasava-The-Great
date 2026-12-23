@@ -316,6 +316,17 @@ export const rasavaApi = {
     token: string,
     body: { name: string; display_order: number }
   ) => apiRequest<FloorSectionDto>(serverUrl, '/floor-sections', { method: 'POST', token, body }),
+  updateFloorSection: (
+    serverUrl: string,
+    token: string,
+    id: string,
+    body: { name: string; display_order: number }
+  ) =>
+    apiRequest<FloorSectionDto>(serverUrl, `/floor-sections/${id}`, {
+      method: 'PUT',
+      token,
+      body,
+    }),
   deleteFloorSection: (serverUrl: string, token: string, id: string) =>
     apiRequest<{ deleted?: boolean }>(serverUrl, `/floor-sections/${id}`, {
       method: 'DELETE',
@@ -328,8 +339,14 @@ export const rasavaApi = {
     token: string,
     body: { section_id?: string | null; zone_name: string; table_code: string; capacity: number }
   ) => apiRequest<TableSummary>(serverUrl, '/tables', { method: 'POST', token, body }),
-  deleteTable: (serverUrl: string, token: string, id: string) =>
-    apiRequest<{ deleted?: boolean }>(serverUrl, `/tables/${id}`, { method: 'DELETE', token }),
+  updateTable: (
+    serverUrl: string,
+    token: string,
+    tableId: string,
+    body: { section_id?: string | null; zone_name: string; table_code: string; capacity: number }
+  ) => apiRequest<{ updated?: boolean }>(serverUrl, `/tables/${tableId}`, { method: 'PUT', token, body }),
+  deleteTable: (serverUrl: string, token: string, tableId: string) =>
+    apiRequest<{ deleted?: boolean }>(serverUrl, `/tables/${tableId}`, { method: 'DELETE', token }),
   seatTable: (
     serverUrl: string,
     token: string,
@@ -348,6 +365,23 @@ export const rasavaApi = {
       `/tables/${tableId}/seat`,
       { method: 'POST', token, body }
     ),
+  editTableParty: (
+    serverUrl: string,
+    token: string,
+    tableId: string,
+    body: {
+      pax: number;
+      guest_name?: string | null;
+      guest_phone?: string | null;
+      notes?: string | null;
+      expected_version?: number;
+    }
+  ) =>
+    apiRequest<{ updated?: boolean }>(serverUrl, `/tables/${tableId}/party`, {
+      method: 'PATCH',
+      token,
+      body,
+    }),
   transferTable: (
     serverUrl: string,
     token: string,
@@ -469,6 +503,25 @@ export const rasavaApi = {
       charge_ids?: string[];
     }
   ) => apiRequest<OrderDetailView>(serverUrl, '/orders', { method: 'POST', token, body }),
+  updateOrderGuest: (
+    serverUrl: string,
+    token: string,
+    orderId: string,
+    body: {
+      pax?: number | null;
+      guest_name?: string | null;
+      guest_phone?: string | null;
+      delivery_address?: string | null;
+      customer_id?: string | null;
+      notes?: string | null;
+      expected_version?: number;
+    }
+  ) =>
+    apiRequest<{ updated?: boolean }>(serverUrl, `/orders/${orderId}/guest`, {
+      method: 'PATCH',
+      token,
+      body,
+    }),
   updateDispatchStatus: (
     serverUrl: string,
     token: string,
@@ -689,8 +742,8 @@ export const rasavaApi = {
     ),
 
   // KDS
-  listKots: (serverUrl: string, token: string) =>
-    apiRequest<KdsTicketView[]>(serverUrl, '/kots', { token }),
+  listKots: (serverUrl: string, token: string, status: 'ACTIVE' | 'ALL' = 'ALL') =>
+    apiRequest<KdsTicketView[]>(serverUrl, `/kots?status=${status}`, { token }),
   bumpKot: (serverUrl: string, token: string, kotId: string) =>
     apiRequest<{ kds_status: string }>(serverUrl, `/kots/${kotId}/bump`, {
       method: 'POST',

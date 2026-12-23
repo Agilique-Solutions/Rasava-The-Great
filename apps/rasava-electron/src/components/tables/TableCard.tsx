@@ -10,11 +10,14 @@ import { Heading, Text } from '@astryxdesign/core/Text';
 import {
   ArrowRightLeft,
   CheckCircle2,
+  FileText,
   Link2,
   LogOut,
+  Pencil,
   Receipt,
   Trash2,
   UserPlus,
+  Users,
   UtensilsCrossed,
 } from 'lucide-react';
 import { formatMinor, hasPermission } from '@/lib/permissions';
@@ -32,6 +35,8 @@ export interface TableCardProps {
   isEditMode: boolean;
   hasVacantTables: boolean;
   onSeat: (table: TableSummary) => void;
+  onEditParty: (table: TableSummary) => void;
+  onGenerateBill: (table: TableSummary) => void;
   onOpenOrder: (orderId: string) => void;
   onOpenBilling: (orderId: string) => void;
   onTransfer: (table: TableSummary) => void;
@@ -39,7 +44,8 @@ export interface TableCardProps {
   onUnmerge: (tableId: string) => void;
   onMarkServed: (tableId: string) => void;
   onReopen: (table: TableSummary) => void;
-  onVacate: (tableId: string) => void;
+  onVacate: (table: TableSummary) => void;
+  onEditTable: (table: TableSummary) => void;
   onDeleteTable: (tableId: string) => void;
 }
 
@@ -50,6 +56,8 @@ export function TableCard({
   isEditMode,
   hasVacantTables,
   onSeat,
+  onEditParty,
+  onGenerateBill,
   onOpenOrder,
   onOpenBilling,
   onTransfer,
@@ -58,6 +66,7 @@ export function TableCard({
   onMarkServed,
   onReopen,
   onVacate,
+  onEditTable,
   onDeleteTable,
 }: TableCardProps) {
   const statusKey = normalizeTableStatus(table.status);
@@ -94,6 +103,12 @@ export function TableCard({
   const moreMenuItems = useMemo<DropdownMenuOption[]>(() => {
     if (isEditMode) {
       return [
+        {
+          id: 'edit-table',
+          label: 'Edit Table',
+          icon: <Icon icon={Pencil} size="sm" />,
+          onClick: () => onEditTable(table),
+        },
         {
           id: 'delete',
           label: 'Delete Table',
@@ -142,6 +157,27 @@ export function TableCard({
       });
     }
 
+    items.push({
+      id: 'edit-party',
+      label: 'Edit Party / Guest',
+      icon: <Icon icon={Users} size="sm" />,
+      onClick: () => onEditParty(table),
+    });
+
+    if (
+      statusKey !== 'billed' &&
+      table.active_order_id &&
+      table.running_total_minor > 0 &&
+      hasPermission(session, 'pos.settle')
+    ) {
+      items.push({
+        id: 'generate-bill',
+        label: 'Quick Generate Bill',
+        icon: <Icon icon={FileText} size="sm" />,
+        onClick: () => onGenerateBill(table),
+      });
+    }
+
     if (statusKey === 'in_kitchen') {
       items.push({
         id: 'mark-served',
@@ -179,8 +215,9 @@ export function TableCard({
     items.push({
       id: 'vacate',
       label: 'Vacate Table',
+      variant: 'destructive',
       icon: <Icon icon={LogOut} size="sm" />,
-      onClick: () => onVacate(table.id),
+      onClick: () => onVacate(table),
     });
 
     return items;
@@ -189,6 +226,9 @@ export function TableCard({
     isEditMode,
     isMergedChild,
     onDeleteTable,
+    onEditParty,
+    onEditTable,
+    onGenerateBill,
     onMarkServed,
     onMerge,
     onOpenBilling,
@@ -214,7 +254,10 @@ export function TableCard({
   );
 
   const handlePrimaryClick = () => {
-    if (isEditMode) return;
+    if (isEditMode) {
+      onEditTable(table);
+      return;
+    }
     if (isMergedChild) {
       onUnmerge(table.id);
       return;
@@ -336,13 +379,9 @@ export function TableCard({
     </>
   );
 
-  const cardElement = isEditMode ? (
-    <Card padding={2} width="100%" elevation="none" style={cardStyle}>
-      {cardInner}
-    </Card>
-  ) : (
+  const cardElement = (
     <ClickableCard
-      label={`Table ${table.table_code}`}
+      label={isEditMode ? `Edit Table ${table.table_code}` : `Table ${table.table_code}`}
       padding={2}
       width="100%"
       elevation="none"

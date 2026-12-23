@@ -677,6 +677,7 @@ export interface KdsTicketView {
     order_item_id: string;
     name: string;
     qty_delta_th: number;
+    selected_modifiers?: SelectedModifierSnap[];
     note: string | null;
   }>;
 }

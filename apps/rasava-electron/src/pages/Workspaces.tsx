@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Banner } from '@astryxdesign/core/Banner';
@@ -7,8 +7,6 @@ import { Card } from '@astryxdesign/core/Card';
 import { Center } from '@astryxdesign/core/Center';
 import { CheckboxInput } from '@astryxdesign/core/CheckboxInput';
 import { ClickableCard } from '@astryxdesign/core/ClickableCard';
-import { Divider } from '@astryxdesign/core/Divider';
-import type { DropdownMenuOption } from '@astryxdesign/core/DropdownMenu';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { Grid } from '@astryxdesign/core/Grid';
 import { Icon } from '@astryxdesign/core/Icon';
@@ -19,15 +17,10 @@ import {
   LayoutContent,
   LayoutFooter,
   LayoutHeader,
-  LayoutPanel,
-  StackItem,
   VStack,
 } from '@astryxdesign/core/Layout';
 import { List, ListItem } from '@astryxdesign/core/List';
-import { MoreMenu } from '@astryxdesign/core/MoreMenu';
 import { NumberInput } from '@astryxdesign/core/NumberInput';
-import { Popover } from '@astryxdesign/core/Popover';
-import { ResizeHandle, useResizable } from '@astryxdesign/core/Resizable';
 import { ScrollableArea } from '@astryxdesign/core/ScrollableArea';
 import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
 import { Selector } from '@astryxdesign/core/Selector';
@@ -38,41 +31,29 @@ import { TextInput } from '@astryxdesign/core/TextInput';
 import { Timestamp } from '@astryxdesign/core/Timestamp';
 import { useToast } from '@astryxdesign/core/Toast';
 import {
-  Ban,
   Check,
   CheckCircle2,
   Flame,
-  Hash,
-  Minus,
   Pencil,
   Plus,
-  Receipt,
   RotateCcw,
   Search,
-  ShoppingBag,
-  Star,
-  StickyNote,
   Trash2,
-  UserPlus,
   UtensilsCrossed,
 } from 'lucide-react';
 import { useDashboardToolbar } from '@/components/dashboard/DashboardToolbarContext';
 import { TableCard } from '@/components/tables/TableCard';
-import { DietaryIcon } from '@/components/ui/DietaryIcon';
 import { FormDialog } from '@/components/ui/FormDialog';
 import { LogoLoading } from '@/components/ui/LogoLoading';
 import { TablePagination } from '@/components/ui/TablePagination';
 import { rasavaApi } from '@/lib/api';
-import { formatMinor, hasPermission } from '@/lib/permissions';
-import { getChannelLabel, getKotStatusDisplay } from '@/lib/presenters';
+import { hasPermission } from '@/lib/permissions';
+import { getKotStatusDisplay } from '@/lib/presenters';
 import type {
-  CartLine,
+  FloorSectionDto,
   KdsTicketView,
   LoginResponse,
-  MenuItemDto,
-  OrderSummaryView,
   OutletSettingsDto,
-  SelectedModifierSnap,
   TableSummary,
 } from '@/lib/types';
 
@@ -127,6 +108,22 @@ export function TablesWorkspace({
 
   const [isAddSectionOpen, setIsAddSectionOpen] = useState(false);
   const [newSectionName, setNewSectionName] = useState('');
+
+  const [editPartyTarget, setEditPartyTarget] = useState<TableSummary | null>(null);
+  const [editPartyPax, setEditPartyPax] = useState(2);
+  const [editPartyName, setEditPartyName] = useState('');
+  const [editPartyPhone, setEditPartyPhone] = useState('');
+  const [editPartyNotes, setEditPartyNotes] = useState('');
+
+  const [vacateTarget, setVacateTarget] = useState<TableSummary | null>(null);
+
+  const [renameSectionTarget, setRenameSectionTarget] = useState<FloorSectionDto | null>(null);
+  const [renameSectionName, setRenameSectionName] = useState('');
+
+  const [editTableTarget, setEditTableTarget] = useState<TableSummary | null>(null);
+  const [editTableCode, setEditTableCode] = useState('');
+  const [editTableCap, setEditTableCap] = useState(4);
+  const [editTableSectionId, setEditTableSectionId] = useState('');
 
   const { data: sections = [] } = useQuery({
     queryKey: ['tables', 'sections', serverUrl],
@@ -210,22 +207,86 @@ export function TablesWorkspace({
   }, [searchQuery, sections, tables]);
 
   const seatMutation = useMutation({
-    mutationFn: (t: TableSummary) =>
-      rasavaApi.seatTable(serverUrl, session.token, t.id, {
+    mutationFn: async ({ table, openPos }: { table: TableSummary; openPos: boolean }) => ({
+      res: await rasavaApi.seatTable(serverUrl, session.token, table.id, {
         pax: Math.max(1, seatPax),
         guest_name: seatGuestName.trim() || undefined,
         guest_phone: seatGuestPhone.trim() || undefined,
-        expected_version: t.version,
+        expected_version: table.version,
       }),
-    onSuccess: (res) => {
+      openPos,
+    }),
+    onSuccess: ({ res, openPos }) => {
       invalidateFloorAndOrders(queryClient);
       setSeatTarget(null);
       setSeatGuestName('');
       setSeatGuestPhone('');
-      onNavigatePosOrder(res.order_id);
+      if (openPos) {
+        onNavigatePosOrder(res.order_id);
+      }
       toast({ body: `Seated party (${res.order_number})` });
     },
     onError: (err) => setActionError(err instanceof Error ? err.message : 'Unable to seat table'),
+  });
+
+  const editPartyMutation = useMutation({
+    mutationFn: () =>
+      rasavaApi.editTableParty(serverUrl, session.token, editPartyTarget!.id, {
+        pax: Math.max(1, editPartyPax),
+        guest_name: editPartyName.trim() || null,
+        guest_phone: editPartyPhone.trim() || null,
+        notes: editPartyNotes.trim() || null,
+        expected_version: editPartyTarget!.version,
+      }),
+    onSuccess: () => {
+      invalidateFloorAndOrders(queryClient);
+      setEditPartyTarget(null);
+      toast({ body: 'Party details updated' });
+    },
+    onError: (err) => setActionError(err instanceof Error ? err.message : 'Update failed'),
+  });
+
+  const generateBillMutation = useMutation({
+    mutationFn: async (table: TableSummary) => {
+      if (!table.active_order_id) throw new Error('No active order on table');
+      const detail = await rasavaApi.getOrderDetail(
+        serverUrl,
+        session.token,
+        table.active_order_id
+      );
+      const inv = await rasavaApi.createInvoice(
+        serverUrl,
+        session.token,
+        table.active_order_id,
+        {
+          doc_type: outlet?.tax_enabled === false ? 'BILL_OF_SUPPLY' : 'TAX_INVOICE',
+          supply_type: 'B2C',
+          bill_discount_minor: detail.discount_minor,
+          items: [],
+          expected_order_version: detail.version,
+        },
+        crypto.randomUUID()
+      );
+      return { inv, table };
+    },
+    onSuccess: ({ inv, table }) => {
+      invalidateFloorAndOrders(queryClient);
+      toast({
+        body: `Bill ${inv.invoice_number} generated for ${table.table_code}`,
+        endContent: hasPermission(session, 'pos.reopen') ? (
+          <Button
+            label="Undo"
+            variant="ghost"
+            size="sm"
+            onClick={() =>
+              tableActionMutation.mutate({ kind: 'reopen', tableId: table.id })
+            }
+          />
+        ) : undefined,
+      });
+    },
+    onError: (err) =>
+      toast({ type: 'error', body: err instanceof Error ? err.message : 'Generate bill failed' }),
   });
 
   const transferMutation = useMutation({
@@ -324,6 +385,38 @@ export function TablesWorkspace({
     onError: (err) => toast({ body: err instanceof Error ? err.message : 'Delete failed' }),
   });
 
+  const renameSectionMutation = useMutation({
+    mutationFn: () =>
+      rasavaApi.updateFloorSection(serverUrl, session.token, renameSectionTarget!.id, {
+        name: renameSectionName.trim(),
+        display_order: renameSectionTarget!.display_order,
+      }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['tables'] });
+      setRenameSectionTarget(null);
+      toast({ body: 'Section renamed' });
+    },
+    onError: (err) => setActionError(err instanceof Error ? err.message : 'Rename failed'),
+  });
+
+  const updateTableMutation = useMutation({
+    mutationFn: () => {
+      const targetSec = sections.find((s) => s.id === editTableSectionId);
+      return rasavaApi.updateTable(serverUrl, session.token, editTableTarget!.id, {
+        section_id: targetSec?.id ?? (editTableTarget!.section_id || null),
+        zone_name: targetSec?.name ?? editTableTarget!.zone_name,
+        table_code: editTableCode.trim(),
+        capacity: Math.max(1, editTableCap),
+      });
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['tables'] });
+      setEditTableTarget(null);
+      toast({ body: 'Table updated' });
+    },
+    onError: (err) => setActionError(err instanceof Error ? err.message : 'Update table failed'),
+  });
+
   return (
     <LayoutContent padding={4} isScrollable>
       <VStack gap={4} width="100%">
@@ -367,6 +460,20 @@ export function TablesWorkspace({
                     <Text type="supporting" color="secondary" size="sm">
                       ({group.tables.length} {group.tables.length === 1 ? 'table' : 'tables'})
                     </Text>
+                    {isEditMode && sections.find((s) => s.id === group.id) && (
+                      <IconButton
+                        icon={<Icon icon={Pencil} size="sm" />}
+                        label={`Rename ${group.name}`}
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => {
+                          const sec = sections.find((s) => s.id === group.id);
+                          if (!sec) return;
+                          setRenameSectionTarget(sec);
+                          setRenameSectionName(sec.name);
+                        }}
+                      />
+                    )}
                   </HStack>
                   {isEditMode && group.tables.length === 0 && (
                     <Button
@@ -395,6 +502,15 @@ export function TablesWorkspace({
                         setSeatGuestName('');
                         setSeatGuestPhone('');
                       }}
+                      onEditParty={(t) => {
+                        setActionError(null);
+                        setEditPartyTarget(t);
+                        setEditPartyPax(t.current_pax ?? Math.min(2, t.capacity));
+                        setEditPartyName(t.guest_name ?? '');
+                        setEditPartyPhone(t.guest_phone ?? '');
+                        setEditPartyNotes('');
+                      }}
+                      onGenerateBill={(t) => generateBillMutation.mutate(t)}
                       onOpenOrder={onNavigatePosOrder}
                       onOpenBilling={onNavigateOrderBilling}
                       onTransfer={(t) => {
@@ -414,7 +530,13 @@ export function TablesWorkspace({
                           version: t.version,
                         })
                       }
-                      onVacate={(id) => tableActionMutation.mutate({ kind: 'vacate', tableId: id })}
+                      onVacate={(t) => setVacateTarget(t)}
+                      onEditTable={(t) => {
+                        setEditTableTarget(t);
+                        setEditTableCode(t.table_code);
+                        setEditTableCap(t.capacity);
+                        setEditTableSectionId(t.section_id || '');
+                      }}
                       onDeleteTable={(id) => tableActionMutation.mutate({ kind: 'delete', tableId: id })}
                     />
                   ))}
@@ -487,10 +609,42 @@ export function TablesWorkspace({
         onClose={() => setSeatTarget(null)}
         title={`Seat Table ${seatTarget?.table_code ?? ''}`}
         subtitle={`Capacity ${seatTarget?.capacity ?? 0} seats · ${seatTarget?.zone_name ?? ''}`}
-        submitLabel="Seat & Start Order"
-        isSubmitting={seatMutation.isPending}
-        onSubmit={() => seatTarget && seatMutation.mutate(seatTarget)}
+        footer={
+          <HStack gap={2} justify="end" width="100%">
+            <Button label="Cancel" variant="ghost" size="md" onClick={() => setSeatTarget(null)} />
+            <Button
+              label="Seat Only"
+              variant="secondary"
+              size="md"
+              isLoading={seatMutation.isPending}
+              onClick={() => seatTarget && seatMutation.mutate({ table: seatTarget, openPos: false })}
+            />
+            <Button
+              label="Seat & Start Order"
+              variant="primary"
+              size="md"
+              isLoading={seatMutation.isPending}
+              onClick={() => seatTarget && seatMutation.mutate({ table: seatTarget, openPos: true })}
+            />
+          </HStack>
+        }
       >
+        <VStack gap={1.5} width="100%">
+          <Text type="label" color="secondary" size="sm">
+            Quick Party Size
+          </Text>
+          <HStack gap={1.5} wrap="wrap">
+            {[1, 2, 4, 6].map((n) => (
+              <Button
+                key={n}
+                label={`${n} Pax`}
+                variant={seatPax === n ? 'primary' : 'secondary'}
+                size="sm"
+                onClick={() => setSeatPax(n)}
+              />
+            ))}
+          </HStack>
+        </VStack>
         <NumberInput
           label="Party Size (Pax)"
           value={seatPax}
@@ -513,6 +667,62 @@ export function TablesWorkspace({
           onChange={setSeatGuestPhone}
           width="100%"
         />
+      </FormDialog>
+
+      <FormDialog
+        isOpen={Boolean(editPartyTarget)}
+        onClose={() => setEditPartyTarget(null)}
+        title={`Edit Party · Table ${editPartyTarget?.table_code ?? ''}`}
+        submitLabel="Update Party"
+        isSubmitting={editPartyMutation.isPending}
+        onSubmit={() => editPartyMutation.mutate()}
+      >
+        <NumberInput
+          label="Party Size (Pax)"
+          value={editPartyPax}
+          min={1}
+          max={50}
+          onChange={(v) => setEditPartyPax(v ?? 1)}
+          width="100%"
+        />
+        <TextInput
+          label="Guest Name"
+          value={editPartyName}
+          onChange={setEditPartyName}
+          width="100%"
+        />
+        <TextInput
+          label="Guest Phone"
+          value={editPartyPhone}
+          onChange={setEditPartyPhone}
+          width="100%"
+        />
+        <TextInput
+          label="Table Note"
+          value={editPartyNotes}
+          onChange={setEditPartyNotes}
+          width="100%"
+        />
+      </FormDialog>
+
+      <FormDialog
+        isOpen={Boolean(vacateTarget)}
+        onClose={() => setVacateTarget(null)}
+        title={`Vacate Table ${vacateTarget?.table_code ?? ''}?`}
+        subtitle="Clears active table assignment so a new party can be seated."
+        submitLabel="Vacate Table"
+        submitVariant="destructive"
+        isSubmitting={tableActionMutation.isPending}
+        onSubmit={() => {
+          if (!vacateTarget) return;
+          const id = vacateTarget.id;
+          setVacateTarget(null);
+          tableActionMutation.mutate({ kind: 'vacate', tableId: id });
+        }}
+      >
+        <Text type="body" size="sm">
+          Are you sure you want to vacate {vacateTarget?.table_code ?? 'this table'}?
+        </Text>
       </FormDialog>
 
       <FormDialog
@@ -611,1042 +821,61 @@ export function TablesWorkspace({
           width="100%"
         />
       </FormDialog>
+
+      <FormDialog
+        isOpen={Boolean(renameSectionTarget)}
+        onClose={() => setRenameSectionTarget(null)}
+        title="Rename Floor Section"
+        submitLabel="Rename"
+        isSubmitDisabled={!renameSectionName.trim()}
+        isSubmitting={renameSectionMutation.isPending}
+        onSubmit={() => renameSectionMutation.mutate()}
+      >
+        <TextInput
+          label="Section Name"
+          value={renameSectionName}
+          onChange={setRenameSectionName}
+          width="100%"
+        />
+      </FormDialog>
+
+      <FormDialog
+        isOpen={Boolean(editTableTarget)}
+        onClose={() => setEditTableTarget(null)}
+        title={`Edit Table ${editTableTarget?.table_code ?? ''}`}
+        submitLabel="Save Table"
+        isSubmitDisabled={!editTableCode.trim()}
+        isSubmitting={updateTableMutation.isPending}
+        onSubmit={() => updateTableMutation.mutate()}
+      >
+        <TextInput
+          label="Table Code"
+          value={editTableCode}
+          onChange={setEditTableCode}
+          width="100%"
+        />
+        <NumberInput
+          label="Seating Capacity"
+          value={editTableCap}
+          min={1}
+          max={30}
+          onChange={(v) => setEditTableCap(v ?? 4)}
+          width="100%"
+        />
+        {sections.length > 0 && (
+          <Selector
+            label="Floor Section"
+            options={sections.map((s) => ({ value: s.id, label: s.name }))}
+            value={editTableSectionId}
+            onChange={setEditTableSectionId}
+            width="100%"
+          />
+        )}
+      </FormDialog>
     </LayoutContent>
   );
 }
-
-// ===========================================================================
-// 2. 3-Pane Order Punch View (Matches Rusty Rasava OrderPunchView)
-// ===========================================================================
-
-function parseShortCodeCommand(raw: string): { code: string; qty: number; error?: string } {
-  const trimmed = raw.trim();
-  if (!trimmed.includes('*')) return { code: trimmed, qty: 1 };
-  const parts = trimmed.split('*');
-  if (parts.length !== 2) return { code: '', qty: 1, error: 'Use qty*code (e.g. 2*101)' };
-  const left = parts[0]!.trim();
-  const right = parts[1]!.trim();
-  if (/^\d+$/.test(left) && right) {
-    return { code: right, qty: Math.max(1, Number(left)) };
-  }
-  if (/^\d+$/.test(right) && left) {
-    return { code: left, qty: Math.max(1, Number(right)) };
-  }
-  return { code: '', qty: 1, error: 'Use qty*code (e.g. 2*101)' };
-}
-
-const PosMenuItemCard = memo(function PosMenuItemCard({
-  item,
-  resolvedPriceMinor,
-  stagedQty,
-  isFavorite,
-  outlet,
-  onSelectCard,
-  onDecrement,
-  onToggleFavorite,
-  onToggleStock,
-}: {
-  item: MenuItemDto;
-  resolvedPriceMinor: number;
-  stagedQty: number;
-  isFavorite: boolean;
-  outlet?: OutletSettingsDto;
-  onSelectCard: (item: MenuItemDto) => void;
-  onDecrement: (itemId: string) => void;
-  onToggleFavorite: (itemId: string) => void;
-  onToggleStock: (item: MenuItemDto) => void;
-}) {
-  const formattedPrice = formatMinor(
-    resolvedPriceMinor,
-    outlet?.currency_symbol,
-    outlet?.minor_unit_decimals
-  );
-
-  const menuOptions: DropdownMenuOption[] = [
-    {
-      id: 'fav',
-      label: isFavorite ? 'Remove from Favourites' : 'Mark as Favourite',
-      icon: <Icon icon={Star} size="sm" color={isFavorite ? 'accent' : 'secondary'} />,
-      onClick: () => onToggleFavorite(item.id),
-    },
-    {
-      id: 'stock',
-      label: item.is_available ? 'Mark Out of Stock (86)' : 'Mark In Stock',
-      icon: <Icon icon={item.is_available ? Ban : CheckCircle2} size="sm" />,
-      onClick: () => onToggleStock(item),
-    },
-  ];
-
-  return (
-    <ClickableCard
-      label={`${item.name} — ${formattedPrice}`}
-      padding={2}
-      variant={item.is_available ? 'default' : 'muted'}
-      elevation="none"
-      isDisabled={!item.is_available}
-      onClick={() => onSelectCard(item)}
-    >
-      <VStack gap={1.5} width="100%" height="100%" justify="between">
-        <VStack gap={0.5} width="100%">
-          <HStack justify="between" vAlign="center" width="100%" gap={1}>
-            <HStack gap={1.5} vAlign="center">
-              <DietaryIcon type={item.dietary_type} size={14} />
-              {item.short_code && (
-                <Text type="supporting" size="xsm" color="secondary" weight="semibold" hasTabularNumbers>
-                  {item.short_code.toUpperCase()}
-                </Text>
-              )}
-              {isFavorite && <Icon icon={Star} size="xsm" color="accent" />}
-            </HStack>
-
-            <HStack
-              onClick={(e) => e.stopPropagation()}
-              onPointerDown={(e) => e.stopPropagation()}
-              onMouseDown={(e) => e.stopPropagation()}
-            >
-              <MoreMenu items={menuOptions} label={`${item.name} options`} size="sm" variant="ghost" />
-            </HStack>
-          </HStack>
-
-          <Text type="body" weight="semibold" size="sm" maxLines={2}>
-            {item.name}
-          </Text>
-        </VStack>
-
-        <HStack justify="between" vAlign="center" width="100%" gap={1.5}>
-          <Text type="body" weight="bold" size="sm" hasTabularNumbers>
-            {formattedPrice}
-          </Text>
-
-          {!item.is_available ? (
-            <Text type="supporting" size="xsm" color="secondary" weight="medium">
-              Out
-            </Text>
-          ) : (
-            <HStack
-              gap={0}
-              vAlign="center"
-              style={{
-                borderRadius: 'var(--radius-sm)',
-                border: '1px solid var(--color-border)',
-                flexShrink: 0,
-              }}
-              onClick={(e) => e.stopPropagation()}
-              onPointerDown={(e) => e.stopPropagation()}
-              onMouseDown={(e) => e.stopPropagation()}
-            >
-              {stagedQty > 0 && (
-                <>
-                  <IconButton
-                    icon={<Icon icon={Minus} size="xsm" />}
-                    label={`Remove one ${item.name}`}
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => onDecrement(item.id)}
-                  />
-                  <HStack width={18} justify="center" vAlign="center">
-                    <Text type="body" size="xsm" weight="semibold" hasTabularNumbers>
-                      {stagedQty}
-                    </Text>
-                  </HStack>
-                </>
-              )}
-              <IconButton
-                icon={<Icon icon={Plus} size="xsm" />}
-                label={`Add ${item.name}`}
-                variant="ghost"
-                size="sm"
-                onClick={() => onSelectCard(item)}
-              />
-            </HStack>
-          )}
-        </HStack>
-      </VStack>
-    </ClickableCard>
-  );
-});
-
-export function PosCartWorkspace({
-  serverUrl,
-  session,
-  outlet,
-  selectedOrderId,
-  onSelectOrderId,
-  orders,
-  menu,
-  stagedCarts,
-  stagedNotes,
-  onChangeStagedCart,
-  onChangeStagedNote,
-  onMigrateDraftCart,
-  pendingNewOrderRequest,
-  onConsumeNewOrderRequest,
-  onNavigateOrderBilling,
-}: {
-  serverUrl: string;
-  session: LoginResponse;
-  outlet?: OutletSettingsDto;
-  selectedOrderId: string | null;
-  onSelectOrderId: (orderId: string | null) => void;
-  orders: OrderSummaryView[];
-  menu: MenuItemDto[];
-  stagedCarts: Record<string, CartLine[]>;
-  stagedNotes: Record<string, string>;
-  onChangeStagedCart: (
-    orderKey: string,
-    updater: CartLine[] | ((prev: CartLine[]) => CartLine[])
-  ) => void;
-  onChangeStagedNote: (orderKey: string, note: string) => void;
-  onMigrateDraftCart: (targetOrderId: string) => void;
-  pendingNewOrderRequest: { channel: string; nonce: number } | null;
-  onConsumeNewOrderRequest: () => void;
-  onNavigateOrderBilling: (orderId: string) => void;
-}) {
-  const toast = useToast();
-  const queryClient = useQueryClient();
-  const searchInputRef = useRef<HTMLInputElement>(null);
-
-  const [selectedCategory, setSelectedCategory] = useState('all');
-  const [searchQuery, setSearchQuery] = useState('');
-  const [shortCodeQuery, setShortCodeQuery] = useState('');
-  const [shortCodeError, setShortCodeError] = useState<string | null>(null);
-  const [favoriteIds, setFavoriteIds] = useState<Set<string>>(() => {
-    try {
-      const raw = window.localStorage.getItem('rasava:pos-favorites');
-      const arr = raw ? (JSON.parse(raw) as unknown) : [];
-      return Array.isArray(arr) ? new Set(arr.map(String)) : new Set();
-    } catch {
-      return new Set();
-    }
-  });
-
-  // New counter order modal
-  const [isNewOrderOpen, setIsNewOrderOpen] = useState(false);
-  const [newChannel, setNewChannel] = useState('TAKEAWAY');
-  const [newGuestName, setNewGuestName] = useState('');
-  const [newGuestPhone, setNewGuestPhone] = useState('');
-  const [newAddress, setNewAddress] = useState('');
-
-  // Modifier picker dialog
-  const [modTargetItem, setModTargetItem] = useState<MenuItemDto | null>(null);
-  const [modSelections, setModSelections] = useState<Record<string, string[]>>({});
-  const [modNote, setModNote] = useState('');
-
-  const categoriesResizable = useResizable({ defaultSize: 196, minSize: 150, maxSize: 260 });
-  const billingResizable = useResizable({ defaultSize: 400, minSize: 320, maxSize: 520 });
-
-  const activeOrders = useMemo(
-    () => orders.filter((o) => !['CLOSED', 'CANCELLED'].includes(o.status)),
-    [orders]
-  );
-
-  const effectiveOrderId = selectedOrderId ?? activeOrders[0]?.id ?? null;
-  const cartKey = effectiveOrderId ?? '__draft__';
-  const cart = stagedCarts[cartKey] ?? [];
-  const kotNote = stagedNotes[cartKey] ?? '';
-  const setCart = (updater: CartLine[] | ((prev: CartLine[]) => CartLine[])) => {
-    onChangeStagedCart(cartKey, updater);
-  };
-  const setKotNote = (note: string) => {
-    onChangeStagedNote(cartKey, note);
-  };
-
-  useEffect(() => {
-    if (!pendingNewOrderRequest) return;
-    setNewChannel(pendingNewOrderRequest.channel);
-    setIsNewOrderOpen(true);
-    onConsumeNewOrderRequest();
-  }, [onConsumeNewOrderRequest, pendingNewOrderRequest]);
-
-  const selectedOrder = useMemo(
-    () => orders.find((o) => o.id === effectiveOrderId) ?? null,
-    [effectiveOrderId, orders]
-  );
-
-  const { data: orderDetail } = useQuery({
-    queryKey: ['orders', 'detail', serverUrl, effectiveOrderId],
-    queryFn: () => rasavaApi.getOrderDetail(serverUrl, session.token, effectiveOrderId!),
-    enabled: Boolean(effectiveOrderId),
-  });
-
-  const nonTableChannels = useMemo(
-    () => (outlet?.channels ?? []).filter((c) => c.is_active && !c.requires_table),
-    [outlet?.channels]
-  );
-
-  const catalogCategories = useMemo(() => {
-    const names = Array.from(new Set(menu.map((m) => m.category_name)));
-    return [
-      { id: 'favorites', name: 'Favorites' },
-      { id: 'all', name: 'All Dishes' },
-      ...names.map((name) => ({ id: name, name })),
-    ];
-  }, [menu]);
-
-  useDashboardToolbar({
-    label: 'Order Punch',
-    title: selectedOrder
-      ? `${selectedOrder.table_code ? `Table ${selectedOrder.table_code}` : getChannelLabel(selectedOrder.channel)} · ${selectedOrder.order_number}`
-      : 'Order Punch',
-    endContent: (
-      <HStack gap={2} vAlign="center">
-        <Selector
-          label="Active Order"
-          isLabelHidden
-          placeholder="Select open order..."
-          size="sm"
-          width={240}
-          options={activeOrders.map((o) => ({
-            value: o.id,
-            label: `${o.order_number} · ${o.table_code ? `T-${o.table_code}` : getChannelLabel(o.channel)}`,
-          }))}
-          value={effectiveOrderId ?? undefined}
-          onChange={(val) => onSelectOrderId(val)}
-        />
-        <Button
-          label="New Counter Order"
-          variant="secondary"
-          size="sm"
-          icon={<Icon icon={Plus} size="sm" />}
-          onClick={() => {
-            setNewChannel(nonTableChannels[0]?.code ?? 'TAKEAWAY');
-            setIsNewOrderOpen(true);
-          }}
-        />
-      </HStack>
-    ),
-  });
-
-  const createOrderMutation = useMutation({
-    mutationFn: () =>
-      rasavaApi.createOrder(serverUrl, session.token, {
-        channel: newChannel,
-        created_via: 'POS_ELECTRON',
-        guest_name: newGuestName.trim() || null,
-        guest_phone: newGuestPhone.trim() || null,
-        delivery_address: newAddress.trim() || null,
-      }),
-    onSuccess: (created) => {
-      invalidateFloorAndOrders(queryClient);
-      if (!effectiveOrderId) {
-        onMigrateDraftCart(created.id);
-      }
-      onSelectOrderId(created.id);
-      setIsNewOrderOpen(false);
-      setNewGuestName('');
-      setNewGuestPhone('');
-      setNewAddress('');
-      toast({ body: `Started ${created.order_number}` });
-    },
-    onError: (err) => toast({ body: err instanceof Error ? err.message : 'Unable to create order' }),
-  });
-
-  const fireMutation = useMutation({
-    mutationFn: async () => {
-      if (!effectiveOrderId) {
-        throw new Error('Select a table/order or create a New Counter Order first.');
-      }
-      return rasavaApi.fireKot(
-        serverUrl,
-        session.token,
-        effectiveOrderId,
-        {
-          note: kotNote.trim() || undefined,
-          cart_items: cart.map((c) => ({
-            menu_item_id: c.item.id,
-            qty_thousandths: c.qty * 1000,
-            note: c.note.trim() || undefined,
-            selected_modifiers: c.selected_modifiers,
-          })),
-        },
-        crypto.randomUUID()
-      );
-    },
-    onSuccess: () => {
-      setCart([]);
-      setKotNote('');
-      invalidateFloorAndOrders(queryClient);
-      void queryClient.invalidateQueries({ queryKey: ['orders', 'detail'] });
-      toast({ body: 'Local terminal cart fired to kitchen!' });
-    },
-    onError: (err) => toast({ body: err instanceof Error ? err.message : 'Failed to fire KOT' }),
-  });
-
-  const toggleStockMutation = useMutation({
-    mutationFn: (item: MenuItemDto) =>
-      rasavaApi.toggleMenuAvailability(serverUrl, session.token, item.id, !item.is_available),
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ['menu'] }),
-  });
-
-  const resolveItemPrice = (item: MenuItemDto) => {
-    if (selectedOrder?.channel && item.channel_prices) {
-      const ov = item.channel_prices.find((cp) => cp.channel_code === selectedOrder.channel);
-      if (ov) return ov.price_minor;
-    }
-    return item.base_price_minor;
-  };
-
-  const addToCartDirect = (
-    item: MenuItemDto,
-    selectedModifiers: SelectedModifierSnap[] = [],
-    note = '',
-    qtyDelta = 1
-  ) => {
-    const modSig = selectedModifiers.map((m) => `${m.group_name}:${m.option_name}`).join('|');
-    const key = `${item.id}::${modSig}::${note}`;
-    setCart((prev) => {
-      const existing = prev.find((p) => p.key === key);
-      if (existing) {
-        return prev.map((p) => (p.key === key ? { ...p, qty: p.qty + qtyDelta } : p));
-      }
-      return [...prev, { key, item, qty: qtyDelta, note, selected_modifiers: selectedModifiers }];
-    });
-  };
-
-  const handleSelectCard = (item: MenuItemDto) => {
-    const groups = item.modifiers ?? [];
-    if (groups.length > 0) {
-      const defaults: Record<string, string[]> = {};
-      for (const g of groups) {
-        defaults[g.id] = g.options.filter((o) => o.is_default).map((o) => o.id);
-      }
-      setModSelections(defaults);
-      setModNote('');
-      setModTargetItem(item);
-      return;
-    }
-    addToCartDirect(item);
-  };
-
-  const handleShortCodeEnter = () => {
-    const parsed = parseShortCodeCommand(shortCodeQuery);
-    if (parsed.error) {
-      setShortCodeError(parsed.error);
-      return;
-    }
-    const norm = parsed.code.trim().toLowerCase();
-    const match =
-      menu.find((m) => m.is_active && m.is_available && m.short_code?.toLowerCase() === norm) ??
-      menu.find(
-        (m) => m.is_active && m.is_available && m.short_code?.toLowerCase().startsWith(norm)
-      );
-    if (!match) {
-      setShortCodeError(`No dish matches "${parsed.code}"`);
-      return;
-    }
-    addToCartDirect(match, [], '', parsed.qty);
-    setShortCodeQuery('');
-    setShortCodeError(null);
-  };
-
-  const toggleFavorite = (itemId: string) => {
-    setFavoriteIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(itemId)) next.delete(itemId);
-      else next.add(itemId);
-      try {
-        window.localStorage.setItem('rasava:pos-favorites', JSON.stringify(Array.from(next)));
-      } catch {
-        // ignore storage errors
-      }
-      return next;
-    });
-  };
-
-  const stagedQtyByMenuId = useMemo(() => {
-    const counts: Record<string, number> = {};
-    for (const c of cart) {
-      counts[c.item.id] = (counts[c.item.id] ?? 0) + c.qty;
-    }
-    return counts;
-  }, [cart]);
-
-  const filteredItems = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return menu.filter((item) => {
-      if (!item.is_active) return false;
-      if (selectedCategory === 'favorites' && !favoriteIds.has(item.id)) return false;
-      if (
-        selectedCategory !== 'all' &&
-        selectedCategory !== 'favorites' &&
-        item.category_name !== selectedCategory
-      ) {
-        return false;
-      }
-      if (!q) return true;
-      return (
-        item.name.toLowerCase().includes(q) ||
-        (item.short_code ?? '').toLowerCase().includes(q)
-      );
-    });
-  }, [favoriteIds, menu, searchQuery, selectedCategory]);
-
-  const stagedTotalMinor = cart.reduce((acc, c) => {
-    const modsDelta = c.selected_modifiers.reduce((mAcc, m) => mAcc + m.price_delta_minor, 0);
-    return acc + (resolveItemPrice(c.item) + modsDelta) * c.qty;
-  }, 0);
-
-  const firedItems = useMemo(
-    () => (orderDetail?.items ?? []).filter((it) => it.kot_status !== 'VOIDED'),
-    [orderDetail?.items]
-  );
-
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'F2') {
-        e.preventDefault();
-        searchInputRef.current?.focus();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
-
-  return (
-    <>
-      <Layout
-        height="fill"
-        defaultHasDividers
-        start={
-          <>
-            <LayoutPanel
-              resizable={{ ...categoriesResizable.props }}
-              hasDivider={false}
-              isScrollable
-              padding={3}
-              role="navigation"
-              label="Menu categories"
-            >
-              <VStack width="100%">
-                <List
-                  density="compact"
-                  edge="padded"
-                  header={
-                    <Text type="label" size="sm" color="secondary" weight="semibold">
-                      CATEGORIES
-                    </Text>
-                  }
-                >
-                  {catalogCategories.map((cat) => {
-                    const isSelected = selectedCategory === cat.id;
-                    return (
-                      <ListItem
-                        key={cat.id}
-                        itemKey={cat.id}
-                        isSelected={isSelected}
-                        style={
-                          isSelected ? { backgroundColor: 'var(--color-neutral)' } : undefined
-                        }
-                        onClick={() => setSelectedCategory(cat.id)}
-                        label={
-                          <Text
-                            type="body"
-                            size="base"
-                            weight={isSelected ? 'semibold' : 'medium'}
-                            maxLines={1}
-                          >
-                            {cat.name}
-                          </Text>
-                        }
-                      />
-                    );
-                  })}
-                </List>
-              </VStack>
-            </LayoutPanel>
-            <ResizeHandle resizable={categoriesResizable} hasDivider>
-              {null}
-            </ResizeHandle>
-          </>
-        }
-        content={
-          <LayoutContent padding={0} isScrollable={false}>
-            <Layout
-              height="fill"
-              header={
-                <LayoutHeader padding={3} hasDivider>
-                  <HStack gap={2} vAlign="center" width="100%" wrap="wrap">
-                    <StackItem size="fill" style={{ flex: 3 }}>
-                      <TextInput
-                        ref={searchInputRef}
-                        label="Search Menu"
-                        isLabelHidden
-                        type="search"
-                        placeholder="Search dish or code... (F2)"
-                        value={searchQuery}
-                        onChange={setSearchQuery}
-                        size="sm"
-                        startIcon={Search}
-                        width="100%"
-                        hasClear
-                        autoComplete="off"
-                      />
-                    </StackItem>
-                    <StackItem size="fill" style={{ flex: 2 }}>
-                      <TextInput
-                        label="Short Code"
-                        isLabelHidden
-                        placeholder="2*101 + Enter"
-                        value={shortCodeQuery}
-                        onChange={(val) => {
-                          setShortCodeQuery(val);
-                          if (shortCodeError) setShortCodeError(null);
-                        }}
-                        onEnter={handleShortCodeEnter}
-                        status={
-                          shortCodeError
-                            ? { type: 'error', message: shortCodeError }
-                            : undefined
-                        }
-                        statusVariant="tooltip"
-                        size="sm"
-                        startIcon={Hash}
-                        width="100%"
-                        hasClear
-                        autoComplete="off"
-                      />
-                    </StackItem>
-                  </HStack>
-                </LayoutHeader>
-              }
-              content={
-                <LayoutContent isScrollable padding={3}>
-                  {filteredItems.length === 0 ? (
-                    <Center axis="both" width="100%" minHeight="280px">
-                      <EmptyState
-                        title="No matching items"
-                        description="Try clearing your search or selecting another category."
-                        isCompact
-                        actions={
-                          <Button
-                            label="Show All Dishes"
-                            variant="secondary"
-                            size="sm"
-                            onClick={() => {
-                              setSearchQuery('');
-                              setShortCodeQuery('');
-                              setSelectedCategory('all');
-                            }}
-                          />
-                        }
-                      />
-                    </Center>
-                  ) : (
-                    <Grid
-                      columns={{ minWidth: 168, repeat: 'fill' }}
-                      align="stretch"
-                      gap={2}
-                      width="100%"
-                    >
-                      {filteredItems.map((item) => (
-                        <PosMenuItemCard
-                          key={item.id}
-                          item={item}
-                          resolvedPriceMinor={resolveItemPrice(item)}
-                          stagedQty={stagedQtyByMenuId[item.id] ?? 0}
-                          isFavorite={favoriteIds.has(item.id)}
-                          outlet={outlet}
-                          onSelectCard={handleSelectCard}
-                          onDecrement={(itemId) =>
-                            setCart((prev) =>
-                              prev
-                                .map((c) => (c.item.id === itemId ? { ...c, qty: c.qty - 1 } : c))
-                                .filter((c) => c.qty > 0)
-                            )
-                          }
-                          onToggleFavorite={toggleFavorite}
-                          onToggleStock={(m) => toggleStockMutation.mutate(m)}
-                        />
-                      ))}
-                    </Grid>
-                  )}
-                </LayoutContent>
-              }
-            />
-          </LayoutContent>
-        }
-        end={
-          <>
-            <ResizeHandle resizable={billingResizable} isReversed hasDivider>
-              {null}
-            </ResizeHandle>
-            <LayoutPanel
-              resizable={{ ...billingResizable.props }}
-              hasDivider={false}
-              padding={0}
-              isScrollable={false}
-              label="Local Cart and Order Summary"
-            >
-              <Layout
-                height="fill"
-                header={
-                  <LayoutHeader padding={3} hasDivider>
-                    <HStack justify="between" vAlign="center" width="100%">
-                      <VStack gap={0}>
-                        <Text type="body" weight="bold" size="base">
-                          {selectedOrder
-                            ? selectedOrder.table_code
-                              ? `Table ${selectedOrder.table_code}`
-                              : getChannelLabel(selectedOrder.channel)
-                            : 'Local Terminal Cart'}
-                        </Text>
-                        <Text type="supporting" color="secondary" size="xsm">
-                          {selectedOrder ? selectedOrder.order_number : 'Link or create order'}
-                        </Text>
-                      </VStack>
-
-                      <Popover
-                        placement="below"
-                        content={
-                          <VStack gap={2} padding={3} width={260}>
-                            <TextInput
-                              label="Kitchen KOT Note"
-                              placeholder="Less spicy, Jain prep..."
-                              value={kotNote}
-                              onChange={setKotNote}
-                              width="100%"
-                            />
-                          </VStack>
-                        }
-                      >
-                        <IconButton
-                          icon={<Icon icon={StickyNote} size="sm" />}
-                          label="KOT Preparation Note"
-                          variant="ghost"
-                          size="sm"
-                        />
-                      </Popover>
-                    </HStack>
-                  </LayoutHeader>
-                }
-                content={
-                  <LayoutContent padding={0} isScrollable>
-                    {cart.length === 0 && firedItems.length === 0 ? (
-                      <Center axis="both" width="100%" minHeight={220} padding={4}>
-                        <EmptyState
-                          icon={<Icon icon={ShoppingBag} size="md" />}
-                          title="Order is empty"
-                          description="Select dishes from the menu or enter 2*101 short codes."
-                          isCompact
-                        />
-                      </Center>
-                    ) : (
-                      <VStack gap={0} width="100%">
-                        {cart.length > 0 && (
-                          <VStack gap={0} width="100%">
-                            <HStack
-                              justify="between"
-                              vAlign="center"
-                              width="100%"
-                              paddingInline={3}
-                              paddingBlock={2}
-                              style={{ backgroundColor: 'var(--color-background-muted)' }}
-                            >
-                              <Text type="label" size="xsm" color="secondary" weight="semibold">
-                                NEW ITEMS ({cart.reduce((a, c) => a + c.qty, 0)})
-                              </Text>
-                              <Button
-                                label="Clear"
-                                variant="ghost"
-                                size="sm"
-                                onClick={() => setCart([])}
-                              />
-                            </HStack>
-                            <List density="compact" edge="padded" hasDividers>
-                              {cart.map((entry) => {
-                                const unitTotal =
-                                  resolveItemPrice(entry.item) +
-                                  entry.selected_modifiers.reduce(
-                                    (a, m) => a + m.price_delta_minor,
-                                    0
-                                  );
-                                return (
-                                  <ListItem
-                                    key={entry.key}
-                                    itemKey={entry.key}
-                                    label={
-                                      <HStack gap={1.5} vAlign="start" width="100%">
-                                        <DietaryIcon type={entry.item.dietary_type} size={14} />
-                                        <StackItem size="fill">
-                                          <VStack gap={0} width="100%">
-                                            <Text type="body" weight="medium" size="sm" maxLines={2}>
-                                              {entry.item.name}
-                                            </Text>
-                                            {entry.selected_modifiers.length > 0 && (
-                                              <Text type="supporting" color="secondary" size="xsm">
-                                                {entry.selected_modifiers
-                                                  .map((m) => m.option_name)
-                                                  .join(', ')}
-                                              </Text>
-                                            )}
-                                          </VStack>
-                                        </StackItem>
-                                      </HStack>
-                                    }
-                                    endContent={
-                                      <HStack gap={1} vAlign="center">
-                                        <HStack
-                                          gap={0}
-                                          vAlign="center"
-                                          style={{
-                                            borderRadius: 'var(--radius-sm)',
-                                            border: '1px solid var(--color-border)',
-                                          }}
-                                        >
-                                          <IconButton
-                                            icon={<Icon icon={Minus} size="xsm" />}
-                                            label="Decrease"
-                                            variant="ghost"
-                                            size="sm"
-                                            onClick={() =>
-                                              setCart((prev) =>
-                                                prev
-                                                  .map((p) =>
-                                                    p.key === entry.key
-                                                      ? { ...p, qty: p.qty - 1 }
-                                                      : p
-                                                  )
-                                                  .filter((p) => p.qty > 0)
-                                              )
-                                            }
-                                          />
-                                          <HStack width={18} justify="center" vAlign="center">
-                                            <Text type="body" size="xsm" weight="semibold" hasTabularNumbers>
-                                              {entry.qty}
-                                            </Text>
-                                          </HStack>
-                                          <IconButton
-                                            icon={<Icon icon={Plus} size="xsm" />}
-                                            label="Increase"
-                                            variant="ghost"
-                                            size="sm"
-                                            onClick={() =>
-                                              setCart((prev) =>
-                                                prev.map((p) =>
-                                                  p.key === entry.key
-                                                    ? { ...p, qty: p.qty + 1 }
-                                                    : p
-                                                )
-                                              )
-                                            }
-                                          />
-                                        </HStack>
-                                        <Text type="body" weight="semibold" size="sm" hasTabularNumbers>
-                                          {formatMinor(
-                                            unitTotal * entry.qty,
-                                            outlet?.currency_symbol,
-                                            outlet?.minor_unit_decimals
-                                          )}
-                                        </Text>
-                                      </HStack>
-                                    }
-                                  />
-                                );
-                              })}
-                            </List>
-                          </VStack>
-                        )}
-
-                        {firedItems.length > 0 && (
-                          <VStack gap={0} width="100%">
-                            <HStack
-                              justify="between"
-                              vAlign="center"
-                              width="100%"
-                              paddingInline={3}
-                              paddingBlock={2}
-                              style={{ backgroundColor: 'var(--color-background-muted)' }}
-                            >
-                              <Text type="label" size="xsm" color="secondary" weight="semibold">
-                                FIRED TO KITCHEN ({firedItems.reduce((a, i) => a + i.qty_thousandths / 1000, 0)})
-                              </Text>
-                            </HStack>
-                            <List density="compact" edge="padded" hasDividers>
-                              {firedItems.map((fi) => (
-                                <ListItem
-                                  key={fi.id}
-                                  itemKey={fi.id}
-                                  label={
-                                    <VStack gap={0}>
-                                      <Text type="body" weight="medium" size="sm">
-                                        {fi.qty_thousandths / 1000}x {fi.name}
-                                      </Text>
-                                      <Text type="supporting" color="secondary" size="xsm">
-                                        {fi.kot_status} · {fi.kitchen_station}
-                                      </Text>
-                                    </VStack>
-                                  }
-                                  endContent={
-                                    <Text type="body" weight="semibold" size="sm" hasTabularNumbers>
-                                      {formatMinor(
-                                        fi.unit_price_minor * (fi.qty_thousandths / 1000),
-                                        outlet?.currency_symbol,
-                                        outlet?.minor_unit_decimals
-                                      )}
-                                    </Text>
-                                  }
-                                />
-                              ))}
-                            </List>
-                          </VStack>
-                        )}
-                      </VStack>
-                    )}
-                  </LayoutContent>
-                }
-                footer={
-                  <LayoutFooter padding={3} hasDivider>
-                    <VStack gap={3} width="100%">
-                      {cart.length > 0 && (
-                        <HStack justify="between" width="100%">
-                          <Text type="body" size="sm" color="secondary">
-                            New Cart Subtotal
-                          </Text>
-                          <Text type="body" weight="bold" size="sm" hasTabularNumbers>
-                            {formatMinor(
-                              stagedTotalMinor,
-                              outlet?.currency_symbol,
-                              outlet?.minor_unit_decimals
-                            )}
-                          </Text>
-                        </HStack>
-                      )}
-                      {orderDetail && (
-                        <HStack justify="between" width="100%">
-                          <Text type="body" weight="bold">
-                            Fired Total (incl. tax)
-                          </Text>
-                          <Text type="body" weight="bold" hasTabularNumbers>
-                            {formatMinor(
-                              orderDetail.preview_total_minor,
-                              outlet?.currency_symbol,
-                              outlet?.minor_unit_decimals
-                            )}
-                          </Text>
-                        </HStack>
-                      )}
-                      <HStack gap={2} width="100%">
-                        <Button
-                          label="Fire KOT"
-                          variant="primary"
-                          size="lg"
-                          width="100%"
-                          icon={<Icon icon={Flame} size="sm" />}
-                          isDisabled={!effectiveOrderId || cart.length === 0}
-                          isLoading={fireMutation.isPending}
-                          onClick={() => fireMutation.mutate()}
-                        />
-                        {effectiveOrderId && (
-                          <Button
-                            label="Bill & Settle"
-                            variant="secondary"
-                            size="lg"
-                            icon={<Icon icon={Receipt} size="sm" />}
-                            onClick={() => onNavigateOrderBilling(effectiveOrderId)}
-                          />
-                        )}
-                      </HStack>
-                    </VStack>
-                  </LayoutFooter>
-                }
-              />
-            </LayoutPanel>
-          </>
-        }
-      />
-
-      <FormDialog
-        isOpen={isNewOrderOpen}
-        onClose={() => setIsNewOrderOpen(false)}
-        title="New Counter / Delivery Order"
-        subtitle="Creates a non-table order on the local server."
-        submitLabel="Create Order"
-        isSubmitting={createOrderMutation.isPending}
-        onSubmit={() => createOrderMutation.mutate()}
-      >
-        <Selector
-          label="Order Channel"
-          options={
-            nonTableChannels.length > 0
-              ? nonTableChannels.map((c) => ({ value: c.code, label: c.label }))
-              : [
-                  { value: 'TAKEAWAY', label: 'Takeaway' },
-                  { value: 'DELIVERY', label: 'Delivery' },
-                ]
-          }
-          value={newChannel}
-          onChange={setNewChannel}
-          width="100%"
-        />
-        <TextInput label="Guest Name" value={newGuestName} onChange={setNewGuestName} width="100%" />
-        <TextInput label="Guest Phone" value={newGuestPhone} onChange={setNewGuestPhone} width="100%" />
-        <TextInput label="Delivery Address" value={newAddress} onChange={setNewAddress} width="100%" />
-      </FormDialog>
-
-      <FormDialog
-        isOpen={Boolean(modTargetItem)}
-        onClose={() => setModTargetItem(null)}
-        title={modTargetItem?.name ?? 'Customize Item'}
-        subtitle="Select variants and add-ons."
-        submitLabel="Add to Cart"
-        onSubmit={() => {
-          if (!modTargetItem) return;
-          const snaps: SelectedModifierSnap[] = [];
-          for (const g of modTargetItem.modifiers ?? []) {
-            const chosenIds = modSelections[g.id] ?? [];
-            for (const opt of g.options) {
-              if (chosenIds.includes(opt.id)) {
-                snaps.push({
-                  group_name: g.name,
-                  option_name: opt.name,
-                  price_delta_minor: opt.price_delta_minor,
-                });
-              }
-            }
-          }
-          addToCartDirect(modTargetItem, snaps, modNote.trim());
-          setModTargetItem(null);
-        }}
-      >
-        {(modTargetItem?.modifiers ?? []).map((g) => (
-          <VStack key={g.id} gap={1.5} width="100%">
-            <Text type="body" size="sm" weight="semibold">
-              {g.name} ({g.selection_type})
-            </Text>
-            {g.options.map((opt) => {
-              const checked = (modSelections[g.id] ?? []).includes(opt.id);
-              return (
-                <CheckboxInput
-                  key={opt.id}
-                  label={`${opt.name}${opt.price_delta_minor !== 0 ? ` (+${formatMinor(opt.price_delta_minor, outlet?.currency_symbol, outlet?.minor_unit_decimals)})` : ''}`}
-                  value={checked}
-                  onChange={(isChecked) => {
-                    setModSelections((prev) => {
-                      const cur = prev[g.id] ?? [];
-                      if (g.selection_type === 'SINGLE') {
-                        return { ...prev, [g.id]: isChecked ? [opt.id] : [] };
-                      }
-                      return {
-                        ...prev,
-                        [g.id]: isChecked ? [...cur, opt.id] : cur.filter((x) => x !== opt.id),
-                      };
-                    });
-                  }}
-                />
-              );
-            })}
-          </VStack>
-        ))}
-        <TextInput
-          label="Item Preparation Note"
-          value={modNote}
-          onChange={setModNote}
-          width="100%"
-        />
-      </FormDialog>
-    </>
-  );
-}
+export { PosCartWorkspace } from '@/pages/PosCartWorkspace';
 
 // ===========================================================================
 // 3. Kitchen Display System (Matches Rusty Rasava kots.tsx, no Held tab)
@@ -1923,6 +1152,15 @@ export function KdsWorkspace({
                                         <Text type="body" size="sm" weight="medium">
                                           {item.name}
                                         </Text>
+                                        {item.selected_modifiers &&
+                                          item.selected_modifiers.length > 0 && (
+                                            <Text type="supporting" color="secondary" size="xsm">
+                                              +{' '}
+                                              {item.selected_modifiers
+                                                .map((m) => m.option_name)
+                                                .join(', ')}
+                                            </Text>
+                                          )}
                                         {item.note && (
                                           <Text type="supporting" color="secondary" size="xsm">
                                             Note: {item.note}
