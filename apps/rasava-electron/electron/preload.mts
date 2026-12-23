@@ -15,6 +15,7 @@ export interface DiscoveredHub {
   outletName: string;
   apiVersion: string;
   initialized: boolean;
+  source?: 'mdns' | 'loopback';
   host: string;
   port: number;
   url: string;

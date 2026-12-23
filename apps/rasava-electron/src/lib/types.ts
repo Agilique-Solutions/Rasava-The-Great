@@ -1,3 +1,13 @@
+export type WsConnectionStatus = 'connecting' | 'connected' | 'disconnected';
+
+export interface CartLine {
+  key: string;
+  item: MenuItemDto;
+  qty: number;
+  note: string;
+  selected_modifiers: SelectedModifierSnap[];
+}
+
 export interface TerminalConfig {
   deviceId: string;
   serverUrl: string;
@@ -13,6 +23,7 @@ export interface DiscoveredHub {
   outletName: string;
   apiVersion: string;
   initialized?: boolean;
+  source?: 'mdns' | 'loopback';
   host: string;
   port: number;
   url: string;

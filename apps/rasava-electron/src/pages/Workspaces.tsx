@@ -66,6 +66,7 @@ import { rasavaApi } from '@/lib/api';
 import { formatMinor, hasPermission } from '@/lib/permissions';
 import { getChannelLabel, getKotStatusDisplay } from '@/lib/presenters';
 import type {
+  CartLine,
   KdsTicketView,
   LoginResponse,
   MenuItemDto,
@@ -618,14 +619,6 @@ export function TablesWorkspace({
 // 2. 3-Pane Order Punch View (Matches Rusty Rasava OrderPunchView)
 // ===========================================================================
 
-interface CartLine {
-  key: string;
-  item: MenuItemDto;
-  qty: number;
-  note: string;
-  selected_modifiers: SelectedModifierSnap[];
-}
-
 function parseShortCodeCommand(raw: string): { code: string; qty: number; error?: string } {
   const trimmed = raw.trim();
   if (!trimmed.includes('*')) return { code: trimmed, qty: 1 };
@@ -781,6 +774,13 @@ export function PosCartWorkspace({
   onSelectOrderId,
   orders,
   menu,
+  stagedCarts,
+  stagedNotes,
+  onChangeStagedCart,
+  onChangeStagedNote,
+  onMigrateDraftCart,
+  pendingNewOrderRequest,
+  onConsumeNewOrderRequest,
   onNavigateOrderBilling,
 }: {
   serverUrl: string;
@@ -790,6 +790,16 @@ export function PosCartWorkspace({
   onSelectOrderId: (orderId: string | null) => void;
   orders: OrderSummaryView[];
   menu: MenuItemDto[];
+  stagedCarts: Record<string, CartLine[]>;
+  stagedNotes: Record<string, string>;
+  onChangeStagedCart: (
+    orderKey: string,
+    updater: CartLine[] | ((prev: CartLine[]) => CartLine[])
+  ) => void;
+  onChangeStagedNote: (orderKey: string, note: string) => void;
+  onMigrateDraftCart: (targetOrderId: string) => void;
+  pendingNewOrderRequest: { channel: string; nonce: number } | null;
+  onConsumeNewOrderRequest: () => void;
   onNavigateOrderBilling: (orderId: string) => void;
 }) {
   const toast = useToast();
@@ -800,8 +810,6 @@ export function PosCartWorkspace({
   const [searchQuery, setSearchQuery] = useState('');
   const [shortCodeQuery, setShortCodeQuery] = useState('');
   const [shortCodeError, setShortCodeError] = useState<string | null>(null);
-  const [kotNote, setKotNote] = useState('');
-  const [cart, setCart] = useState<CartLine[]>([]);
   const [favoriteIds, setFavoriteIds] = useState<Set<string>>(() => {
     try {
       const raw = window.localStorage.getItem('rasava:pos-favorites');
@@ -833,6 +841,23 @@ export function PosCartWorkspace({
   );
 
   const effectiveOrderId = selectedOrderId ?? activeOrders[0]?.id ?? null;
+  const cartKey = effectiveOrderId ?? '__draft__';
+  const cart = stagedCarts[cartKey] ?? [];
+  const kotNote = stagedNotes[cartKey] ?? '';
+  const setCart = (updater: CartLine[] | ((prev: CartLine[]) => CartLine[])) => {
+    onChangeStagedCart(cartKey, updater);
+  };
+  const setKotNote = (note: string) => {
+    onChangeStagedNote(cartKey, note);
+  };
+
+  useEffect(() => {
+    if (!pendingNewOrderRequest) return;
+    setNewChannel(pendingNewOrderRequest.channel);
+    setIsNewOrderOpen(true);
+    onConsumeNewOrderRequest();
+  }, [onConsumeNewOrderRequest, pendingNewOrderRequest]);
+
   const selectedOrder = useMemo(
     () => orders.find((o) => o.id === effectiveOrderId) ?? null,
     [effectiveOrderId, orders]
@@ -903,6 +928,9 @@ export function PosCartWorkspace({
       }),
     onSuccess: (created) => {
       invalidateFloorAndOrders(queryClient);
+      if (!effectiveOrderId) {
+        onMigrateDraftCart(created.id);
+      }
       onSelectOrderId(created.id);
       setIsNewOrderOpen(false);
       setNewGuestName('');

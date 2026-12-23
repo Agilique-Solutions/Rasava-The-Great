@@ -72,6 +72,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = build_router(state);
     let addr = format!("0.0.0.0:{port}");
     let listener = tokio::net::TcpListener::bind(&addr).await?;
+    let beacon_path = std::env::temp_dir().join("rasava-local-hub.json");
+    let beacon_payload = format!("{{\"port\":{port},\"pid\":{}}}", std::process::id());
+    if let Err(e) = std::fs::write(&beacon_path, beacon_payload) {
+        tracing::warn!(
+            "failed to write local discovery beacon {}: {e}",
+            beacon_path.display()
+        );
+    }
     info!(
         "rasava-local-server listening on http://{addr} (db={}, initialized={})",
         db_path.display(),

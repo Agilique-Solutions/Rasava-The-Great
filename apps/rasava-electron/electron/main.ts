@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -32,6 +34,7 @@ export interface DiscoveredHub {
   outletName: string;
   apiVersion: string;
   initialized: boolean;
+  source?: 'mdns' | 'loopback';
   host: string;
   port: number;
   url: string;
@@ -43,7 +46,8 @@ let bonjourInstance: Bonjour | null = null;
 let bonjourBrowser: ReturnType<Bonjour['find']> | null = null;
 let bonjourRequeryTimer: NodeJS.Timeout | null = null;
 let powerSaveBlockerId: number | null = null;
-const discoveredHubs = new Map<string, DiscoveredHub>();
+const mdnsHubs = new Map<string, DiscoveredHub>();
+const loopbackHubs = new Map<string, DiscoveredHub>();
 
 interface WindowBoundsState {
   width: number;
@@ -188,6 +192,7 @@ function serviceToHub(service: Service): DiscoveredHub | null {
     outletName: txt.outlet_name || service.name,
     apiVersion: txt.api_version || '',
     initialized: txt.initialized !== 'false',
+    source: 'mdns',
     host,
     port,
     url: `http://${host}:${port}`,
@@ -195,13 +200,140 @@ function serviceToHub(service: Service): DiscoveredHub | null {
   };
 }
 
+function getMergedHubs(): DiscoveredHub[] {
+  return [...loopbackHubs.values(), ...mdnsHubs.values()];
+}
+
 function broadcastHubs() {
   if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('rasava:mdns-updated', Array.from(discoveredHubs.values()));
+    mainWindow.webContents.send('rasava:mdns-updated', getMergedHubs());
   }
 }
 
-function startMdnsBrowser() {
+function collectLocalCandidatePorts(): number[] {
+  const ports = new Set<number>([8443]);
+  const envPort = Number(process.env.RASAVA_PORT);
+  if (Number.isInteger(envPort) && envPort > 0 && envPort <= 65535) {
+    ports.add(envPort);
+  }
+  try {
+    const cfgUrl = readConfig().serverUrl;
+    if (cfgUrl) {
+      const parsedUrl = new URL(cfgUrl);
+      if (
+        (parsedUrl.hostname === '127.0.0.1' || parsedUrl.hostname === 'localhost') &&
+        parsedUrl.port
+      ) {
+        const savedPort = Number(parsedUrl.port);
+        if (Number.isInteger(savedPort) && savedPort > 0 && savedPort <= 65535) {
+          ports.add(savedPort);
+        }
+      }
+    }
+  } catch {
+    // ignore malformed saved URL
+  }
+  const beaconPath = path.join(os.tmpdir(), 'rasava-local-hub.json');
+  try {
+    if (fs.existsSync(beaconPath)) {
+      const parsed = JSON.parse(fs.readFileSync(beaconPath, 'utf8')) as { port?: unknown };
+      const beaconPort = Number(parsed.port);
+      if (Number.isInteger(beaconPort) && beaconPort > 0 && beaconPort <= 65535) {
+        ports.add(beaconPort);
+      }
+    }
+  } catch {
+    // ignore invalid or stale beacon file
+  }
+  return Array.from(ports);
+}
+
+function probeLocalPort(port: number): Promise<DiscoveredHub | null> {
+  return new Promise((resolve) => {
+    const req = http.get(
+      {
+        host: '127.0.0.1',
+        port,
+        path: '/health',
+        timeout: 1500,
+      },
+      (res) => {
+        if ((res.statusCode ?? 500) < 200 || (res.statusCode ?? 500) >= 300) {
+          res.resume();
+          resolve(null);
+          return;
+        }
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          body += chunk;
+        });
+        res.on('end', () => {
+          try {
+            const health = JSON.parse(body) as {
+              status?: string;
+              initialized?: boolean;
+              api_version?: string;
+              hub_code?: string | null;
+            };
+            if (health.status !== 'ok') {
+              resolve(null);
+              return;
+            }
+            const initialized = Boolean(health.initialized);
+            const hubCode = health.hub_code || 'rasava-setup';
+            resolve({
+              instanceName: `local-loopback-${port}`,
+              hubCode,
+              outletCode: initialized ? '' : 'SETUP',
+              outletName: initialized
+                ? `This Device (${hubCode})`
+                : 'Rasava Setup Hub (This Device)',
+              apiVersion: health.api_version || '',
+              initialized,
+              source: 'loopback',
+              host: '127.0.0.1',
+              port,
+              url: `http://127.0.0.1:${port}`,
+              lastSeenAt: new Date().toISOString(),
+            });
+          } catch {
+            resolve(null);
+          }
+        });
+      }
+    );
+    req.on('timeout', () => {
+      req.destroy();
+      resolve(null);
+    });
+    req.on('error', () => {
+      resolve(null);
+    });
+  });
+}
+
+async function refreshLoopbackHubs(): Promise<boolean> {
+  const ports = collectLocalCandidatePorts();
+  const results = await Promise.all(ports.map((port) => probeLocalPort(port)));
+  const prevSnapshot = Array.from(loopbackHubs.values())
+    .map((h) => `${h.instanceName}|${h.url}|${h.hubCode}|${h.initialized}`)
+    .sort()
+    .join(';');
+  loopbackHubs.clear();
+  for (const hub of results) {
+    if (hub) {
+      loopbackHubs.set(hub.instanceName, hub);
+    }
+  }
+  const nextSnapshot = Array.from(loopbackHubs.values())
+    .map((h) => `${h.instanceName}|${h.url}|${h.hubCode}|${h.initialized}`)
+    .sort()
+    .join(';');
+  return prevSnapshot !== nextSnapshot;
+}
+
+function startMdnsBrowser(recreateInstance = false) {
   if (bonjourRequeryTimer) {
     clearInterval(bonjourRequeryTimer);
     bonjourRequeryTimer = null;
@@ -214,37 +346,58 @@ function startMdnsBrowser() {
     }
     bonjourBrowser = null;
   }
-  if (!bonjourInstance) {
-    // multicast-dns forwards socket options such as reuseAddr/loopback that ServiceConfig omits from its d.ts.
-    bonjourInstance = new Bonjour(
-      { reuseAddr: true, loopback: true } as unknown as Partial<ServiceConfig>,
-      (err: Error) => {
-        console.warn('[mDNS]', err.message);
-      }
-    );
+  if (recreateInstance && bonjourInstance) {
+    try {
+      bonjourInstance.destroy();
+    } catch {
+      // ignore destroy errors
+    }
+    bonjourInstance = null;
+    mdnsHubs.clear();
   }
-  discoveredHubs.clear();
+  if (!bonjourInstance) {
+    try {
+      // multicast-dns forwards socket options such as reuseAddr/loopback that ServiceConfig omits from its d.ts.
+      bonjourInstance = new Bonjour(
+        { reuseAddr: true, loopback: true } as unknown as Partial<ServiceConfig>,
+        (err: Error) => {
+          console.warn('[mDNS]', err.message);
+        }
+      );
+    } catch (err) {
+      console.warn('[mDNS]', err instanceof Error ? err.message : err);
+      bonjourInstance = null;
+      return;
+    }
+  }
   const handleUpOrUpdate = (service: Service) => {
     const hub = serviceToHub(service);
     if (hub) {
-      discoveredHubs.set(hub.instanceName, hub);
+      mdnsHubs.set(hub.instanceName, hub);
       broadcastHubs();
     }
   };
-  bonjourBrowser = bonjourInstance.find({ type: 'rasava-hub' }, handleUpOrUpdate);
-  bonjourBrowser.on('srv-update', handleUpOrUpdate);
-  bonjourBrowser.on('txt-update', handleUpOrUpdate);
-  bonjourBrowser.on('down', (service: Service) => {
-    discoveredHubs.delete(service.name);
-    broadcastHubs();
-  });
+  try {
+    bonjourBrowser = bonjourInstance.find({ type: 'rasava-hub' }, handleUpOrUpdate);
+    bonjourBrowser.on('srv-update', handleUpOrUpdate);
+    bonjourBrowser.on('txt-update', handleUpOrUpdate);
+    bonjourBrowser.on('down', (service: Service) => {
+      mdnsHubs.delete(service.name);
+      broadcastHubs();
+    });
+  } catch (err) {
+    console.warn('[mDNS]', err instanceof Error ? err.message : err);
+  }
   bonjourRequeryTimer = setInterval(() => {
     try {
       bonjourBrowser?.update();
     } catch {
       // ignore transient socket errors during interface changes
     }
-  }, 4000);
+    void refreshLoopbackHubs().then((changed) => {
+      if (changed) broadcastHubs();
+    });
+  }, 2500);
 }
 
 function installAppMenu() {
@@ -383,11 +536,35 @@ ipcMain.handle('rasava:save-config', (_event, patch: Partial<TerminalConfig>) =>
   return next;
 });
 
-ipcMain.handle('rasava:discover-servers', (_event, rescan = false) => {
-  if (rescan || !bonjourBrowser) {
-    startMdnsBrowser();
+ipcMain.handle('rasava:discover-servers', async (_event, rescan = false) => {
+  if (rescan && mdnsHubs.size === 0) {
+    // Recreate sockets when rescanning with empty mDNS cache so network adapter changes take effect.
+    startMdnsBrowser(true);
+  } else if (rescan || !bonjourBrowser) {
+    startMdnsBrowser(false);
+    try {
+      bonjourBrowser?.update();
+    } catch {
+      // ignore query errors
+    }
   }
-  return Array.from(discoveredHubs.values());
+  await refreshLoopbackHubs();
+  if (rescan && getMergedHubs().length === 0) {
+    // Allow a brief window for LAN mDNS responses when no loopback hub exists.
+    for (let i = 0; i < 12; i += 1) {
+      if (i === 4) {
+        try {
+          bonjourBrowser?.update();
+        } catch {
+          // ignore query errors
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      if (getMergedHubs().length > 0) break;
+    }
+  }
+  broadcastHubs();
+  return getMergedHubs();
 });
 
 ipcMain.handle('rasava:probe-server', async (_event, rawUrl: string) => {
@@ -561,6 +738,7 @@ if (!singleInstanceLock) {
   app.whenReady().then(() => {
     installAppMenu();
     startMdnsBrowser();
+    void refreshLoopbackHubs().then(() => broadcastHubs());
     createWindow();
 
     app.on('activate', () => {

@@ -9,22 +9,26 @@ import { HStack, Layout, LayoutContent, LayoutFooter, VStack } from '@astryxdesi
 import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { useToast } from '@astryxdesign/core/Toast';
-import { RefreshCw, Server, Wifi } from 'lucide-react';
+import { RefreshCw, Server, Wifi, WifiOff } from 'lucide-react';
 import { discoverMdnsServers, probeServerUrl } from '@/lib/api';
 import type { DiscoveredHub, HealthResponse } from '@/lib/types';
 
 export interface ServerConfigDialogProps {
   isOpen: boolean;
   currentServerUrl: string;
+  isCurrentHubOnline?: boolean;
   onClose: () => void;
   onConnected: (info: { serverUrl: string; health: HealthResponse }) => void;
+  onDisconnect?: () => void | Promise<void>;
 }
 
 export function ServerConfigDialog({
   isOpen,
   currentServerUrl,
+  isCurrentHubOnline = false,
   onClose,
   onConnected,
+  onDisconnect,
 }: ServerConfigDialogProps) {
   const toast = useToast();
   const [manualUrl, setManualUrl] = useState(currentServerUrl || 'http://127.0.0.1:8443');
@@ -82,6 +86,20 @@ export function ServerConfigDialog({
     }
   };
 
+  const hasConfiguredServer = Boolean(currentServerUrl.trim());
+  const normalizedCurrent = currentServerUrl.trim().replace(/\/+$/, '');
+  const hasOnlineCurrentInList =
+    hasConfiguredServer &&
+    isCurrentHubOnline &&
+    hubs.some((h) => h.url.replace(/\/+$/, '') === normalizedCurrent);
+
+  const handleDisconnect = async () => {
+    if (!onDisconnect) return;
+    await onDisconnect();
+    setProbeError(null);
+    toast({ body: 'Disconnected from Rasava Hub' });
+  };
+
   return (
     <Dialog
       isOpen={isOpen}
@@ -94,7 +112,7 @@ export function ServerConfigDialog({
       <Layout height="auto">
         <DialogHeader
           title="Connect to Rasava Local Server"
-          subtitle="Select an auto-discovered LAN Hub via mDNS or enter a server address."
+          subtitle="Select a local or LAN Rasava Hub, or enter a server address."
           onOpenChange={(open) => !open && onClose()}
           hasDivider
         />
@@ -104,7 +122,7 @@ export function ServerConfigDialog({
               <HStack gap={2} vAlign="center">
                 <Icon icon={Wifi} size="sm" />
                 <Text type="body" weight="semibold">
-                  Discovered LAN Hubs (_rasava-hub._tcp)
+                  Discovered Hubs (This Device & LAN)
                 </Text>
               </HStack>
               <Button
@@ -129,8 +147,8 @@ export function ServerConfigDialog({
               <Card variant="muted" padding={4} elevation="none" width="100%">
                 <EmptyState
                   icon={<Icon icon={Server} size="md" />}
-                  title="No mDNS servers discovered yet"
-                  description="Ensure rasava-local-server is running on your LAN, or enter the server URL below."
+                  title="No Rasava hubs discovered yet"
+                  description="Start rasava-local-server on this device or on your LAN, then Rescan or enter the URL below."
                 />
               </Card>
             ) : (
@@ -152,6 +170,11 @@ export function ServerConfigDialog({
                             <Text type="body" weight="semibold">
                               {hub.outletName || hub.hubCode}
                             </Text>
+                            {hub.source === 'loopback' ? (
+                              <Badge label="This Device" variant="success" />
+                            ) : (
+                              <Badge label="LAN · mDNS" variant="info" />
+                            )}
                             <Badge label={hub.hubCode} variant="info" />
                             {hub.initialized === false && (
                               <Badge label="Needs Setup" variant="warning" />
@@ -162,13 +185,32 @@ export function ServerConfigDialog({
                             {hub.url} · API v{hub.apiVersion || '?'}
                           </Text>
                         </VStack>
-                        <Button
-                          label={isCurrent ? 'Reconnect' : 'Connect'}
-                          variant={isCurrent ? 'secondary' : 'primary'}
-                          size="sm"
-                          isLoading={isProbing}
-                          onClick={() => void connectToUrl(hub.url)}
-                        />
+                        {isCurrent && isCurrentHubOnline ? (
+                          onDisconnect ? (
+                            <Button
+                              label="Disconnect"
+                              variant="secondary"
+                              size="sm"
+                              icon={<Icon icon={WifiOff} size="sm" />}
+                              onClick={() => void handleDisconnect()}
+                            />
+                          ) : (
+                            <Button
+                              label="Connected"
+                              variant="secondary"
+                              size="sm"
+                              isDisabled
+                            />
+                          )
+                        ) : (
+                          <Button
+                            label="Connect"
+                            variant={isCurrent ? 'secondary' : 'primary'}
+                            size="sm"
+                            isLoading={isProbing}
+                            onClick={() => void connectToUrl(hub.url)}
+                          />
+                        )}
                       </HStack>
                     </Card>
                   );
@@ -197,16 +239,31 @@ export function ServerConfigDialog({
                   status={probeError ? { type: 'error', message: probeError } : undefined}
                   width="100%"
                 />
-                <HStack justify="end" gap={2} width="100%">
-                  <Button label="Cancel" variant="ghost" size="sm" onClick={onClose} />
-                  <Button
-                    type="submit"
-                    label="Test & Connect"
-                    variant="primary"
-                    size="sm"
-                    isLoading={isProbing}
-                    isDisabled={!manualUrl.trim()}
-                  />
+                <HStack
+                  justify={hasConfiguredServer && !hasOnlineCurrentInList && onDisconnect ? 'between' : 'end'}
+                  gap={2}
+                  width="100%"
+                >
+                  {hasConfiguredServer && !hasOnlineCurrentInList && onDisconnect && (
+                    <Button
+                      label="Disconnect Server"
+                      variant="secondary"
+                      size="sm"
+                      icon={<Icon icon={WifiOff} size="sm" />}
+                      onClick={() => void handleDisconnect()}
+                    />
+                  )}
+                  <HStack gap={2}>
+                    <Button label="Cancel" variant="ghost" size="sm" onClick={onClose} />
+                    <Button
+                      type="submit"
+                      label="Test & Connect"
+                      variant="primary"
+                      size="sm"
+                      isLoading={isProbing}
+                      isDisabled={!manualUrl.trim()}
+                    />
+                  </HStack>
                 </HStack>
               </VStack>
             </form>
@@ -214,7 +271,7 @@ export function ServerConfigDialog({
         </LayoutContent>
         <LayoutFooter padding={3} hasDivider>
           <Text type="label" color="secondary">
-            mDNS listens automatically for _rasava-hub._tcp.local services on your local network.
+            Automatically detects hubs on this device (127.0.0.1) offline and on the LAN via mDNS (_rasava-hub._tcp.local).
           </Text>
         </LayoutFooter>
       </Layout>

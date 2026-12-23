@@ -11,9 +11,10 @@ import { Grid } from '@astryxdesign/core/Grid';
 import { Icon } from '@astryxdesign/core/Icon';
 import { HStack, StackItem, VStack } from '@astryxdesign/core/Layout';
 import { Link } from '@astryxdesign/core/Link';
+import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
 import { Heading, Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
-import { CheckCircle2, Server } from 'lucide-react';
+import { CheckCircle2, KeyRound, RefreshCw, Server, WifiOff } from 'lucide-react';
 import { RasavaLogo } from '@/icons';
 import { rasavaApi } from '@/lib/api';
 import type { HealthResponse, LoginResponse, TerminalConfig } from '@/lib/types';
@@ -31,6 +32,8 @@ const pageStyle: CSSProperties = {
 export interface LoginPageProps {
   config: TerminalConfig;
   health: HealthResponse | null;
+  isCheckingServer?: boolean;
+  onRetryConnect?: () => void;
   onOpenServerConfig: () => void;
   onOpenSetupWizard: () => void;
   onLoggedIn: (session: LoginResponse) => void;
@@ -39,18 +42,23 @@ export interface LoginPageProps {
 export function LoginPage({
   config,
   health,
+  isCheckingServer = false,
+  onRetryConnect,
   onOpenServerConfig,
   onOpenSetupWizard,
   onLoggedIn,
 }: LoginPageProps) {
+  const [authMode, setAuthMode] = useState<'password' | 'pin'>('password');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [pin, setPin] = useState('');
   const [fieldErrors, setFieldErrors] = useState<{
     username?: string;
     password?: string;
+    pin?: string;
   }>({});
 
-  const loginMutation = useMutation({
+  const passwordLoginMutation = useMutation({
     mutationFn: () =>
       rasavaApi.login(config.serverUrl, {
         username: username.trim(),
@@ -62,14 +70,39 @@ export function LoginPage({
     },
   });
 
+  const pinLoginMutation = useMutation({
+    mutationFn: () =>
+      rasavaApi.pinSwitch(config.serverUrl, {
+        pin: pin.trim(),
+        device_id: config.deviceId,
+      }),
+    onSuccess: (session) => {
+      onLoggedIn(session);
+    },
+  });
+
   const handleSubmit = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    const nextErrors: { username?: string; password?: string } = {};
+    const nextErrors: { username?: string; password?: string; pin?: string } = {};
 
-    if (!config.serverUrl.trim()) {
+    if (!config.serverUrl.trim() || !health) {
       onOpenServerConfig();
       return;
     }
+
+    if (authMode === 'pin') {
+      if (pin.trim().length < 4) {
+        nextErrors.pin = 'Enter your 4–6 digit staff PIN.';
+      }
+      if (nextErrors.pin) {
+        setFieldErrors(nextErrors);
+        return;
+      }
+      setFieldErrors({});
+      pinLoginMutation.mutate();
+      return;
+    }
+
     if (!username.trim()) {
       nextErrors.username = 'Please enter your username.';
     }
@@ -83,15 +116,20 @@ export function LoginPage({
     }
 
     setFieldErrors({});
-    loginMutation.mutate();
+    passwordLoginMutation.mutate();
   };
 
-  const isSignedIn = loginMutation.isSuccess;
+  const hasConfiguredServer = Boolean(config.serverUrl.trim());
+  const isHubConnected = hasConfiguredServer && health !== null;
   const serverNeedsInit = health !== null && !health.initialized;
+  const isSignedIn = passwordLoginMutation.isSuccess || pinLoginMutation.isSuccess;
+  const activeErrorObj = authMode === 'pin' ? pinLoginMutation.error : passwordLoginMutation.error;
+  const isPending =
+    authMode === 'pin' ? pinLoginMutation.isPending : passwordLoginMutation.isPending;
 
-  const serverError = loginMutation.error
-    ? loginMutation.error instanceof Error
-      ? loginMutation.error.message
+  const serverError = activeErrorObj
+    ? activeErrorObj instanceof Error
+      ? activeErrorObj.message
       : 'Unable to sign in. Please try again.'
     : null;
 
@@ -114,14 +152,14 @@ export function LoginPage({
                   label={
                     health?.hub_code
                       ? health.hub_code
-                      : config.serverUrl
-                        ? 'Server Offline'
-                        : 'No Server'
+                      : hasConfiguredServer
+                        ? 'Hub Offline'
+                        : 'No Hub Selected'
                   }
                   variant={health?.hub_code ? 'success' : 'warning'}
                 />
                 <Button
-                  label="Server"
+                  label={hasConfiguredServer ? 'Switch Hub' : 'Select Hub'}
                   variant="ghost"
                   size="sm"
                   icon={<Icon icon={Server} size="sm" />}
@@ -137,6 +175,48 @@ export function LoginPage({
                     title="You're signed in"
                     description="Redirecting to restaurant workspace..."
                     icon={<Icon icon={CheckCircle2} size="lg" />}
+                  />
+                ) : !hasConfiguredServer ? (
+                  <EmptyState
+                    title="Select a Rasava Hub"
+                    description="Choose a local or LAN Rasava server before signing in."
+                    icon={<Icon icon={Server} size="lg" />}
+                    actions={
+                      <Button
+                        label="Select Hub"
+                        variant="primary"
+                        size="lg"
+                        icon={<Icon icon={Server} size="sm" />}
+                        onClick={onOpenServerConfig}
+                      />
+                    }
+                  />
+                ) : !isHubConnected ? (
+                  <EmptyState
+                    title="Waiting for Rasava Hub"
+                    description={`Unable to reach ${config.serverUrl}. Ensure rasava-local-server is running or switch hubs.`}
+                    icon={<Icon icon={WifiOff} size="lg" />}
+                    actions={
+                      <HStack gap={2} justify="center" wrap="wrap">
+                        {onRetryConnect && (
+                          <Button
+                            label="Retry Now"
+                            variant="secondary"
+                            size="md"
+                            icon={<Icon icon={RefreshCw} size="sm" />}
+                            isLoading={isCheckingServer}
+                            onClick={onRetryConnect}
+                          />
+                        )}
+                        <Button
+                          label="Switch Hub"
+                          variant="primary"
+                          size="md"
+                          icon={<Icon icon={Server} size="sm" />}
+                          onClick={onOpenServerConfig}
+                        />
+                      </HStack>
+                    }
                   />
                 ) : serverNeedsInit ? (
                   <EmptyState
@@ -155,71 +235,114 @@ export function LoginPage({
                 ) : (
                   <form onSubmit={handleSubmit} style={{ width: '100%' }} noValidate>
                     <VStack gap={5} width="100%">
-                      <VStack gap={1}>
+                      <VStack gap={2} width="100%">
                         <Heading level={2} weight="bold">
                           Welcome back
                         </Heading>
                         <Text type="body" color="secondary" size="sm">
-                          Sign in to your Rasava workspace
+                          Sign in to {config.outletName || health.hub_code || 'your Rasava hub'}
                         </Text>
+                        <SegmentedControl
+                          label="Sign in method"
+                          value={authMode}
+                          onChange={(next) => {
+                            setAuthMode(next as 'password' | 'pin');
+                            setFieldErrors({});
+                            passwordLoginMutation.reset();
+                            pinLoginMutation.reset();
+                          }}
+                        >
+                          <SegmentedControlItem label="Password" value="password" />
+                          <SegmentedControlItem label="Quick PIN" value="pin" />
+                        </SegmentedControl>
                       </VStack>
 
-                      <FormLayout>
-                        <TextInput
-                          label="Username"
-                          type="text"
-                          placeholder="Enter your username"
-                          value={username}
-                          onChange={(v) => {
-                            setUsername(v);
-                            if (fieldErrors.username) {
-                              setFieldErrors((prev) => ({ ...prev, username: undefined }));
+                      {authMode === 'pin' ? (
+                        <FormLayout>
+                          <TextInput
+                            label="Staff Quick PIN (4–6 digits)"
+                            type="password"
+                            placeholder="Enter 4–6 digit PIN"
+                            value={pin}
+                            onChange={(v) => {
+                              setPin(v.replace(/\D+/g, '').slice(0, 6));
+                              if (fieldErrors.pin) {
+                                setFieldErrors((prev) => ({ ...prev, pin: undefined }));
+                              }
+                              if (pinLoginMutation.error) pinLoginMutation.reset();
+                            }}
+                            status={
+                              fieldErrors.pin
+                                ? { type: 'error', message: fieldErrors.pin }
+                                : serverError
+                                  ? { type: 'error', message: serverError }
+                                  : undefined
                             }
-                            if (loginMutation.error) loginMutation.reset();
-                          }}
-                          status={
-                            fieldErrors.username
-                              ? { type: 'error', message: fieldErrors.username }
-                              : undefined
-                          }
-                          size="lg"
-                          width="100%"
-                          autoComplete="username"
-                          isRequired
-                        />
-                        <TextInput
-                          label="Password"
-                          type="password"
-                          placeholder="Enter your password"
-                          value={password}
-                          onChange={(v) => {
-                            setPassword(v);
-                            if (fieldErrors.password) {
-                              setFieldErrors((prev) => ({ ...prev, password: undefined }));
-                            }
-                            if (loginMutation.error) loginMutation.reset();
-                          }}
-                          status={
-                            fieldErrors.password
-                              ? { type: 'error', message: fieldErrors.password }
-                              : serverError
-                                ? { type: 'error', message: serverError }
+                            startIcon={KeyRound}
+                            size="lg"
+                            width="100%"
+                            autoComplete="one-time-code"
+                            isRequired
+                          />
+                        </FormLayout>
+                      ) : (
+                        <FormLayout>
+                          <TextInput
+                            label="Username"
+                            type="text"
+                            placeholder="Enter your username"
+                            value={username}
+                            onChange={(v) => {
+                              setUsername(v);
+                              if (fieldErrors.username) {
+                                setFieldErrors((prev) => ({ ...prev, username: undefined }));
+                              }
+                              if (passwordLoginMutation.error) passwordLoginMutation.reset();
+                            }}
+                            status={
+                              fieldErrors.username
+                                ? { type: 'error', message: fieldErrors.username }
                                 : undefined
-                          }
-                          size="lg"
-                          width="100%"
-                          autoComplete="current-password"
-                          isRequired
-                        />
-                      </FormLayout>
+                            }
+                            size="lg"
+                            width="100%"
+                            autoComplete="username"
+                            isRequired
+                          />
+                          <TextInput
+                            label="Password"
+                            type="password"
+                            placeholder="Enter your password"
+                            value={password}
+                            onChange={(v) => {
+                              setPassword(v);
+                              if (fieldErrors.password) {
+                                setFieldErrors((prev) => ({ ...prev, password: undefined }));
+                              }
+                              if (passwordLoginMutation.error) passwordLoginMutation.reset();
+                            }}
+                            status={
+                              fieldErrors.password
+                                ? { type: 'error', message: fieldErrors.password }
+                                : serverError
+                                  ? { type: 'error', message: serverError }
+                                  : undefined
+                            }
+                            size="lg"
+                            width="100%"
+                            autoComplete="current-password"
+                            isRequired
+                          />
+                        </FormLayout>
+                      )}
 
                       <Button
                         type="submit"
-                        label="Login"
+                        label={authMode === 'pin' ? 'Sign In with PIN' : 'Login'}
                         variant="primary"
                         size="lg"
                         width="100%"
-                        isLoading={loginMutation.isPending}
+                        isLoading={isPending}
                       />
                     </VStack>
                   </form>

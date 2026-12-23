@@ -3,6 +3,7 @@ import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { AppShell } from '@astryxdesign/core/AppShell';
 import { Avatar } from '@astryxdesign/core/Avatar';
 import { Badge } from '@astryxdesign/core/Badge';
+import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
 import {
@@ -64,7 +65,12 @@ import {
   type NavGroupId,
   type WorkspaceRouteId,
 } from '@/lib/permissions';
-import type { LoginResponse, OutletSettingsDto, TerminalConfig } from '@/lib/types';
+import type {
+  LoginResponse,
+  OutletSettingsDto,
+  TerminalConfig,
+  WsConnectionStatus,
+} from '@/lib/types';
 
 const ROUTE_ICONS: Record<WorkspaceRouteId, ComponentType<{ className?: string }>> = {
   tables: UtensilsCrossed,
@@ -82,6 +88,7 @@ export interface DashboardShellProps {
   config: TerminalConfig;
   session: LoginResponse;
   outlet?: OutletSettingsDto;
+  wsStatus?: WsConnectionStatus;
   activeRoute: WorkspaceRouteId;
   activeOrdersCount: number;
   activeKotsCount: number;
@@ -239,7 +246,7 @@ function SideNavUserMenu({
         />
         <DropdownMenuItem
           icon={Server}
-          label="Server Connection (mDNS)"
+          label="Hub Connection"
           onClick={onOpenServerConfig}
         />
         {canOpenSettings && (
@@ -336,6 +343,7 @@ export function DashboardShell({
   config,
   session,
   outlet,
+  wsStatus = 'disconnected',
   activeRoute,
   activeOrdersCount,
   activeKotsCount,
@@ -455,10 +463,27 @@ export function DashboardShell({
                 <HStack gap={1.5} vAlign="center">
                   {toolbarEndContent}
                   <Button
-                    label={config.hubCode || 'LAN Hub'}
+                    label={
+                      wsStatus === 'connected'
+                        ? config.hubCode || 'LAN Hub'
+                        : wsStatus === 'connecting'
+                          ? 'Connecting...'
+                          : 'Hub Offline'
+                    }
                     variant="ghost"
                     size="sm"
-                    icon={<StatusDot variant={config.serverUrl ? 'success' : 'error'} label="Hub status" />}
+                    icon={
+                      <StatusDot
+                        variant={
+                          wsStatus === 'connected'
+                            ? 'success'
+                            : wsStatus === 'connecting'
+                              ? 'warning'
+                              : 'error'
+                        }
+                        label="Hub connection status"
+                      />
+                    }
                     onClick={onOpenServerConfig}
                   />
                   {window.rasavaElectron && (
@@ -476,7 +501,27 @@ export function DashboardShell({
           }
           content={
             <LayoutContent padding={0} isScrollable={false}>
-              {children}
+              <Layout height="fill">
+                {wsStatus === 'disconnected' && (
+                  <Banner
+                    status="warning"
+                    container="section"
+                    title="Live connection to Rasava Hub interrupted"
+                    description={`Reconnecting to ${config.serverUrl}. Live table, order, and KDS updates will resume automatically.`}
+                    endContent={
+                      <Button
+                        label="Switch Hub"
+                        variant="ghost"
+                        size="sm"
+                        onClick={onOpenServerConfig}
+                      />
+                    }
+                  />
+                )}
+                <LayoutContent padding={0} isScrollable={false}>
+                  {children}
+                </LayoutContent>
+              </Layout>
             </LayoutContent>
           }
         />

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Center } from '@astryxdesign/core/Center';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
@@ -18,7 +18,12 @@ import {
   resolveDefaultRoute,
   type WorkspaceRouteId,
 } from '@/lib/permissions';
-import type { HealthResponse, LoginResponse, TerminalConfig } from '@/lib/types';
+import type {
+  CartLine,
+  HealthResponse,
+  LoginResponse,
+  TerminalConfig,
+} from '@/lib/types';
 import { useFloorEvents } from '@/lib/ws';
 import { CustomersPage } from '@/pages/CustomersPage';
 import { LoginPage } from '@/pages/LoginPage';
@@ -40,54 +45,101 @@ export function App() {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [session, setSession] = useState<LoginResponse | null>(null);
   const [isServerDialogOpen, setIsServerDialogOpen] = useState(false);
+  const [isCheckingServer, setIsCheckingServer] = useState(false);
   const [showSetupWizard, setShowSetupWizard] = useState(false);
   const [activeRoute, setActiveRoute] = useState<WorkspaceRouteId>('tables');
   const [selectedOrderId, setSelectedOrderId] = useState<string | null>(null);
+  const [pendingNewOrderRequest, setPendingNewOrderRequest] = useState<{
+    channel: string;
+    nonce: number;
+  } | null>(null);
+  const [stagedCarts, setStagedCarts] = useState<Record<string, CartLine[]>>({});
+  const [stagedNotes, setStagedNotes] = useState<Record<string, string>>({});
 
-  // Boot: load terminal config, probe server (or auto-pick single mDNS hub), verify saved token
+  const verifyServerAndSession = useCallback(async (cfgSnapshot: TerminalConfig) => {
+    if (!cfgSnapshot.serverUrl) return null;
+    setIsCheckingServer(true);
+    try {
+      let currentCfg = cfgSnapshot;
+      let probe = await probeServerUrl(currentCfg.serverUrl);
+      // If a saved LAN IP became unreachable (e.g. Wi-Fi disabled), seamlessly fail over to matching loopback hub.
+      if (!probe.ok && currentCfg.hubCode) {
+        const hubs = await discoverMdnsServers(false);
+        const localMatch = hubs.find(
+          (h) => h.source === 'loopback' && h.hubCode === currentCfg.hubCode
+        );
+        if (localMatch) {
+          const localProbe = await probeServerUrl(localMatch.url);
+          if (localProbe.ok && localProbe.health) {
+            currentCfg = await saveTerminalConfig({ serverUrl: localMatch.url });
+            setConfig(currentCfg);
+            probe = localProbe;
+          }
+        }
+      }
+      if (!probe.ok || !probe.health) {
+        setHealth(null);
+        return null;
+      }
+      setHealth(probe.health);
+      if (probe.health.initialized && currentCfg.authToken) {
+        try {
+          const me = await rasavaApi.me(currentCfg.serverUrl, currentCfg.authToken);
+          setSession(me);
+          setActiveRoute(resolveDefaultRoute(me));
+        } catch {
+          const cleared = await saveTerminalConfig({ authToken: null });
+          setConfig(cleared);
+        }
+      }
+      return probe.health;
+    } finally {
+      setIsCheckingServer(false);
+    }
+  }, []);
+
+  // Boot: load terminal config, auto-connect only when a single unambiguous hub exists, verify token
   useEffect(() => {
     let active = true;
     const init = async () => {
       let cfg = await getTerminalConfig();
       if (!cfg.serverUrl) {
         const hubs = await discoverMdnsServers(true);
-        const first = hubs[0];
-        if (first) {
+        if (hubs.length === 1) {
+          const onlyHub = hubs[0]!;
           cfg = await saveTerminalConfig({
-            serverUrl: first.url,
-            hubCode: first.hubCode,
-            outletName: first.outletName,
+            serverUrl: onlyHub.url,
+            hubCode: onlyHub.hubCode,
+            outletName: onlyHub.outletName,
           });
+        } else {
+          // Prompt operator to select which hub to join before showing login when 0 or 2+ hubs are present.
+          if (active) {
+            setIsServerDialogOpen(true);
+          }
         }
       }
       if (!active) return;
       setConfig(cfg);
 
       if (cfg.serverUrl) {
-        const probe = await probeServerUrl(cfg.serverUrl);
-        if (!active) return;
-        if (probe.ok && probe.health) {
-          setHealth(probe.health);
-          if (probe.health.initialized && cfg.authToken) {
-            try {
-              const me = await rasavaApi.me(cfg.serverUrl, cfg.authToken);
-              if (active) {
-                setSession(me);
-                setActiveRoute(resolveDefaultRoute(me));
-              }
-            } catch {
-              await saveTerminalConfig({ authToken: null });
-              if (active) setConfig((c) => (c ? { ...c, authToken: null } : c));
-            }
-          }
-        }
+        await verifyServerAndSession(cfg);
       }
     };
     void init();
     return () => {
       active = false;
     };
-  }, []);
+  }, [verifyServerAndSession]);
+
+  // Cold-boot background retry: if server starts slightly after Electron, connect automatically when reachable.
+  useEffect(() => {
+    if (session || !config?.serverUrl || health !== null) return;
+    const timer = setInterval(() => {
+      void verifyServerAndSession(config);
+    }, 2500);
+    return () => clearInterval(timer);
+  }, [config, health, session, verifyServerAndSession]);
 
   useEffect(() => {
     const bridge = window.rasavaElectron;
@@ -110,7 +162,7 @@ export function App() {
   const token = session?.token ?? '';
   const isAuthenticated = Boolean(config?.serverUrl && session);
 
-  useFloorEvents(serverUrl, isAuthenticated);
+  const wsStatus = useFloorEvents(serverUrl, isAuthenticated);
 
   const { data: outlet } = useQuery({
     queryKey: ['settings', serverUrl],
@@ -151,6 +203,52 @@ export function App() {
     [kots]
   );
 
+  const handleChangeStagedCart = useCallback(
+    (orderKey: string, updater: CartLine[] | ((prev: CartLine[]) => CartLine[])) => {
+      setStagedCarts((prev) => {
+        const current = prev[orderKey] ?? [];
+        const nextList = typeof updater === 'function' ? updater(current) : updater;
+        if (nextList.length === 0) {
+          const { [orderKey]: _removed, ...rest } = prev;
+          return rest;
+        }
+        return { ...prev, [orderKey]: nextList };
+      });
+    },
+    []
+  );
+
+  const handleChangeStagedNote = useCallback((orderKey: string, note: string) => {
+    setStagedNotes((prev) => {
+      if (!note) {
+        const { [orderKey]: _removed, ...rest } = prev;
+        return rest;
+      }
+      return { ...prev, [orderKey]: note };
+    });
+  }, []);
+
+  const handleMigrateDraftCart = useCallback((targetOrderId: string) => {
+    setStagedCarts((prev) => {
+      const draft = prev.__draft__;
+      if (!draft || draft.length === 0) return prev;
+      const { __draft__: _removed, ...rest } = prev;
+      return {
+        ...rest,
+        [targetOrderId]: [...(rest[targetOrderId] ?? []), ...draft],
+      };
+    });
+    setStagedNotes((prev) => {
+      const draftNote = prev.__draft__;
+      if (!draftNote) return prev;
+      const { __draft__: _removed, ...rest } = prev;
+      return {
+        ...rest,
+        [targetOrderId]: rest[targetOrderId] || draftNote,
+      };
+    });
+  }, []);
+
   if (!config) {
     return (
       <Center axis="both" style={{ minHeight: '100vh' }}>
@@ -163,7 +261,43 @@ export function App() {
     );
   }
 
+  const handleDisconnectServer = async () => {
+    if (config.serverUrl && session?.token) {
+      await rasavaApi.logout(config.serverUrl, session.token).catch(() => undefined);
+    }
+    const cleared = await saveTerminalConfig({
+      serverUrl: '',
+      hubCode: '',
+      outletName: '',
+      authToken: null,
+    });
+    setConfig(cleared);
+    setHealth(null);
+    setSession(null);
+    setStagedCarts({});
+    setStagedNotes({});
+    setShowSetupWizard(false);
+    queryClient.clear();
+  };
+
   const handleServerConnected = async (info: { serverUrl: string; health: HealthResponse }) => {
+    const normCurrent = config.serverUrl.replace(/\/+$/, '');
+    const normNext = info.serverUrl.replace(/\/+$/, '');
+    const sameHub =
+      normCurrent === normNext &&
+      (!config.hubCode || !info.health.hub_code || config.hubCode === info.health.hub_code);
+
+    if (sameHub && info.health.initialized) {
+      const updated = await saveTerminalConfig({
+        serverUrl: info.serverUrl,
+        hubCode: info.health.hub_code ?? config.hubCode,
+      });
+      setConfig(updated);
+      setHealth(info.health);
+      setShowSetupWizard(false);
+      return;
+    }
+
     const updated = await saveTerminalConfig({
       serverUrl: info.serverUrl,
       hubCode: info.health.hub_code ?? '',
@@ -172,6 +306,8 @@ export function App() {
     setConfig(updated);
     setHealth(info.health);
     setSession(null);
+    setStagedCarts({});
+    setStagedNotes({});
     setShowSetupWizard(!info.health.initialized);
     queryClient.clear();
   };
@@ -199,6 +335,8 @@ export function App() {
           <LoginPage
             config={config}
             health={health}
+            isCheckingServer={isCheckingServer}
+            onRetryConnect={() => void verifyServerAndSession(config)}
             onOpenServerConfig={() => setIsServerDialogOpen(true)}
             onOpenSetupWizard={() => setShowSetupWizard(true)}
             onLoggedIn={(s) => void handleLoggedIn(s)}
@@ -209,10 +347,16 @@ export function App() {
           config={config}
           session={session}
           outlet={outlet}
+          wsStatus={wsStatus}
           activeRoute={activeRoute}
           activeOrdersCount={activeOrdersCount}
           activeKotsCount={activeKotsCount}
-          onSelectRoute={(r) => setActiveRoute(r)}
+          onSelectRoute={(r, channel) => {
+            setActiveRoute(r);
+            if (r === 'pos' && channel) {
+              setPendingNewOrderRequest({ channel, nonce: Date.now() });
+            }
+          }}
           onOpenServerConfig={() => setIsServerDialogOpen(true)}
           onSessionChanged={(next) => {
             void saveTerminalConfig({ authToken: next.token }).then(setConfig);
@@ -221,6 +365,8 @@ export function App() {
           onLoggedOut={() => {
             void saveTerminalConfig({ authToken: null }).then(setConfig);
             setSession(null);
+            setStagedCarts({});
+            setStagedNotes({});
           }}
         >
           {activeRoute === 'tables' && (
@@ -248,6 +394,13 @@ export function App() {
               onSelectOrderId={(id) => setSelectedOrderId(id)}
               orders={orders}
               menu={menu}
+              stagedCarts={stagedCarts}
+              stagedNotes={stagedNotes}
+              onChangeStagedCart={handleChangeStagedCart}
+              onChangeStagedNote={handleChangeStagedNote}
+              onMigrateDraftCart={handleMigrateDraftCart}
+              pendingNewOrderRequest={pendingNewOrderRequest}
+              onConsumeNewOrderRequest={() => setPendingNewOrderRequest(null)}
               onNavigateOrderBilling={(orderId) => {
                 setSelectedOrderId(orderId);
                 setActiveRoute('orders');
@@ -319,8 +472,10 @@ export function App() {
       <ServerConfigDialog
         isOpen={isServerDialogOpen}
         currentServerUrl={config.serverUrl}
+        isCurrentHubOnline={Boolean(health)}
         onClose={() => setIsServerDialogOpen(false)}
         onConnected={(info) => void handleServerConnected(info)}
+        onDisconnect={() => handleDisconnectServer()}
       />
     </>
   );
