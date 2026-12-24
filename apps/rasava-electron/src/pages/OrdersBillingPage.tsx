@@ -12,7 +12,6 @@ import { Grid } from '@astryxdesign/core/Grid';
 import { Icon } from '@astryxdesign/core/Icon';
 import { IconButton } from '@astryxdesign/core/IconButton';
 import { HStack, Layout, LayoutContent, VStack } from '@astryxdesign/core/Layout';
-import { NumberInput } from '@astryxdesign/core/NumberInput';
 import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
 import { Selector } from '@astryxdesign/core/Selector';
 import {
@@ -31,6 +30,7 @@ import {
   Ban,
   CreditCard,
   ExternalLink,
+  FileText,
   Gift,
   Pencil,
   Plus,
@@ -46,6 +46,7 @@ import {
   CancelKotItemDialog,
   type CancelItemTarget,
 } from '@/components/pos/CancelKotItemDialog';
+import { SettlePaymentDialog } from '@/components/pos/SettlePaymentDialog';
 import { SplitBillDialog } from '@/components/pos/SplitBillDialog';
 import { FormDialog, ManagerPinInput } from '@/components/ui/FormDialog';
 import { SidePane } from '@/components/ui/SidePane';
@@ -144,9 +145,10 @@ export function OrdersBillingPage({
 
   // Payment settlement dialog
   const [payInvoice, setPayInvoice] = useState<OrderInvoiceSummary | null>(null);
-  const [tenders, setTenders] = useState<
-    Array<{ tender_type: string; amountMajor: string; tipMajor: string; psp_ref: string; customer_id: string }>
-  >([]);
+  const [payError, setPayError] = useState<string | null>(null);
+  const [payGuestPhone, setPayGuestPhone] = useState('');
+  const [payGuestName, setPayGuestName] = useState('');
+  const [payCustomerId, setPayCustomerId] = useState<string | null>(null);
 
   // Refund dialog
   const [refundInvoice, setRefundInvoice] = useState<OrderInvoiceSummary | null>(null);
@@ -160,6 +162,7 @@ export function OrdersBillingPage({
   useEffect(() => {
     setDrawerOrderId(selectedOrderId);
     setPayInvoice(null);
+    setPayError(null);
     setRefundInvoice(null);
     setIsSplitOpen(false);
     setSplitError(null);
@@ -475,36 +478,6 @@ export function OrdersBillingPage({
     onError: (err) => toast({ body: err instanceof Error ? err.message : 'Invoice generation failed' }),
   });
 
-  const payValidationError = useMemo(() => {
-    if (!payInvoice) return null;
-    const dueMinor = Math.max(0, payInvoice.total_minor - payInvoice.paid_minor);
-    if (dueMinor <= 0) return null;
-    const methodMap = new Map(activePaymentMethods.map((m) => [m.code, m]));
-    let sumMinor = 0;
-    for (const row of tenders) {
-      const amt = Math.round((Number(row.amountMajor) || 0) * minorScale);
-      if (amt <= 0) return 'Each tender amount must be greater than 0.';
-      sumMinor += amt;
-      const cfg = methodMap.get(row.tender_type);
-      if (cfg?.requires_reference && !row.psp_ref.trim()) {
-        return `${cfg.name} requires a Reference / Transaction ID.`;
-      }
-      if (cfg?.is_credit) {
-        const cust = customers.find((c) => c.id === row.customer_id);
-        if (!cust) return `${cfg.name} requires selecting a customer account.`;
-        if (cust.is_blocked) return `${cust.display_name} is blocked from credit.`;
-        if (!cust.is_credit_allowed) return `Credit is not allowed for ${cust.display_name}.`;
-        if (cust.credit_limit_minor > 0 && cust.credit_balance_minor + amt > cust.credit_limit_minor) {
-          return `Exceeds ${cust.display_name} credit limit.`;
-        }
-      }
-    }
-    if (sumMinor > dueMinor) {
-      return 'Total tenders exceed the remaining invoice balance.';
-    }
-    return null;
-  }, [activePaymentMethods, customers, minorScale, payInvoice, tenders]);
-
   const refundMaxMinor = refundInvoice
     ? Math.max(0, refundInvoice.paid_minor - refundInvoice.refunded_minor)
     : 0;
@@ -515,7 +488,12 @@ export function OrdersBillingPage({
       : null;
 
   const confirmSplitMutation = useMutation({
-    mutationFn: (payload: { split: BatchSplitMode; split_labels: string[] }) =>
+    mutationFn: (payload: {
+      split: BatchSplitMode;
+      split_labels: string[];
+      supply_type?: 'B2C' | 'B2B';
+      buyer_tax_id?: string | null;
+    }) =>
       rasavaApi.splitInvoices(
         serverUrl,
         session.token,
@@ -523,8 +501,8 @@ export function OrdersBillingPage({
         {
           split: payload.split,
           doc_type: docType,
-          supply_type: supplyType,
-          buyer_tax_id: buyerTaxId.trim() || null,
+          supply_type: payload.supply_type ?? supplyType,
+          buyer_tax_id: payload.buyer_tax_id ?? (buyerTaxId.trim() || null),
           split_labels: payload.split_labels,
           expected_order_version: detail!.version,
         },
@@ -544,23 +522,45 @@ export function OrdersBillingPage({
   });
 
   const payMutation = useMutation({
-    mutationFn: () =>
-      rasavaApi.recordPayments(serverUrl, session.token, payInvoice!.id, {
-        tenders: tenders.map((t) => ({
-          tender_type: t.tender_type,
-          amount_minor: Math.round((Number(t.amountMajor) || 0) * minorScale),
-          tip_minor: Math.round((Number(t.tipMajor) || 0) * minorScale),
-          psp_ref: t.psp_ref.trim() || undefined,
+    mutationFn: async (payload: {
+      customer_id?: string | null;
+      tenders: Array<{
+        tender_type: string;
+        amount_minor: number;
+        tendered_minor?: number;
+        tip_minor: number;
+        psp_ref?: string;
+        customer_id?: string | null;
+      }>;
+    }) => {
+      const custId = payload.customer_id ?? detail?.customer_id ?? null;
+      if (detail && custId && custId !== detail.customer_id) {
+        await rasavaApi.updateOrderGuest(serverUrl, session.token, detail.id, {
+          customer_id: custId,
+          guest_name: payGuestName.trim() || detail.guest_name,
+          guest_phone: payGuestPhone.trim() || detail.guest_phone,
+          expected_version: detail.version,
+        });
+      }
+      return rasavaApi.recordPayments(serverUrl, session.token, payInvoice!.id, {
+        tenders: payload.tenders.map((t) => ({
+          ...t,
           idempotency_key: crypto.randomUUID(),
-          customer_id: t.customer_id || null,
+          customer_id: t.customer_id ?? custId,
         })),
-      }),
+      });
+    },
     onSuccess: () => {
       invalidateBillingQueries(queryClient);
       setPayInvoice(null);
+      setPayError(null);
       toast({ body: 'Payment recorded' });
     },
-    onError: (err) => toast({ body: err instanceof Error ? err.message : 'Payment failed' }),
+    onError: (err) => {
+      const msg = err instanceof Error ? err.message : 'Payment failed';
+      setPayError(msg);
+      toast({ type: 'error', body: msg });
+    },
   });
 
   const refundMutation = useMutation({
@@ -600,10 +600,21 @@ export function OrdersBillingPage({
     }
   };
 
-  const printReceiptNow = async () => {
-    if (!receiptData?.invoice_id) return;
+  const openProforma = async (orderId: string) => {
     try {
-      await rasavaApi.reprintInvoice(serverUrl, session.token, receiptData.invoice_id);
+      const r = await rasavaApi.getOrderProforma(serverUrl, session.token, orderId);
+      setReceiptData(r);
+    } catch (err) {
+      toast({ body: err instanceof Error ? err.message : 'Failed to load proforma' });
+    }
+  };
+
+  const printReceiptNow = async () => {
+    if (!receiptData) return;
+    try {
+      if (receiptData.invoice_id) {
+        await rasavaApi.reprintInvoice(serverUrl, session.token, receiptData.invoice_id);
+      }
       await printHtmlOrPopup(
         formatReceiptToHtml(receiptData),
         receiptData.invoice_number
@@ -1172,6 +1183,15 @@ export function OrdersBillingPage({
                       isLoading={billAllMutation.isPending}
                       onClick={() => billAllMutation.mutate()}
                     />
+                    {detail.status === 'OPEN' && (
+                      <Button
+                        label="Proforma"
+                        variant="secondary"
+                        size="sm"
+                        icon={<Icon icon={FileText} size="sm" />}
+                        onClick={() => void openProforma(detail.id)}
+                      />
+                    )}
                     <Button
                       label="Split Bill"
                       variant="secondary"
@@ -1248,18 +1268,11 @@ export function OrdersBillingPage({
                             size="sm"
                             icon={<Icon icon={CreditCard} size="sm" />}
                             onClick={() => {
+                              setPayError(null);
+                              setPayGuestName(detail.guest_name ?? '');
+                              setPayGuestPhone(detail.guest_phone ?? '');
+                              setPayCustomerId(detail.customer_id ?? null);
                               setPayInvoice(inv);
-                              setTenders([
-                                {
-                                  tender_type: activePaymentMethods[0]?.code ?? 'CASH',
-                                  amountMajor: (dueMinor / minorScale).toFixed(
-                                    outlet?.minor_unit_decimals ?? 2
-                                  ),
-                                  tipMajor: '0',
-                                  psp_ref: '',
-                                  customer_id: detail.customer_id ?? '',
-                                },
-                              ]);
                             }}
                           />
                         )}
@@ -1332,8 +1345,8 @@ export function OrdersBillingPage({
           rasavaApi.previewSplitInvoices(serverUrl, session.token, detail!.id, {
             split: payload.split,
             doc_type: docType,
-            supply_type: supplyType,
-            buyer_tax_id: buyerTaxId.trim() || null,
+            supply_type: payload.supply_type ?? supplyType,
+            buyer_tax_id: payload.buyer_tax_id ?? (buyerTaxId.trim() || null),
             split_labels: payload.split_labels,
             expected_order_version: detail!.version,
           })
@@ -1341,107 +1354,39 @@ export function OrdersBillingPage({
         onConfirmSplit={(payload) => confirmSplitMutation.mutate(payload)}
       />
 
-      {/* Settle Payment Dialog */}
-      <FormDialog
+      <SettlePaymentDialog
         isOpen={Boolean(payInvoice)}
-        onClose={() => setPayInvoice(null)}
-        width={540}
-        title={`Settle ${payInvoice?.invoice_number ?? ''}`}
-        subtitle={`Total ${formatMinor(payInvoice?.total_minor ?? 0, outlet?.currency_symbol, outlet?.minor_unit_decimals)} · Due ${formatMinor(payInvoice ? Math.max(0, payInvoice.total_minor - payInvoice.paid_minor) : 0, outlet?.currency_symbol, outlet?.minor_unit_decimals)}`}
-        submitLabel="Confirm Payment"
-        isSubmitDisabled={Boolean(payValidationError)}
-        isSubmitting={payMutation.isPending}
-        onSubmit={() => payMutation.mutate()}
-      >
-        {payValidationError && (
-          <Banner status="warning" container="section" title={payValidationError} />
-        )}
-        {tenders.map((row, idx) => (
-          <Card key={idx} variant="muted" padding={3} elevation="none" width="100%">
-            <VStack gap={2} width="100%">
-              <Grid columns={{ minWidth: 130, max: 3, repeat: 'fit' }} gap={2} width="100%">
-                <Selector
-                  label="Method"
-                  options={activePaymentMethods.map((m) => ({ value: m.code, label: m.name }))}
-                  value={row.tender_type}
-                  onChange={(v) =>
-                    setTenders((prev) =>
-                      prev.map((r, i) => (i === idx ? { ...r, tender_type: v } : r))
-                    )
-                  }
-                  width="100%"
-                />
-                <TextInput
-                  label="Amount"
-                  value={row.amountMajor}
-                  onChange={(v) =>
-                    setTenders((prev) =>
-                      prev.map((r, i) => (i === idx ? { ...r, amountMajor: v } : r))
-                    )
-                  }
-                  width="100%"
-                />
-                <TextInput
-                  label="Tip"
-                  value={row.tipMajor}
-                  onChange={(v) =>
-                    setTenders((prev) =>
-                      prev.map((r, i) => (i === idx ? { ...r, tipMajor: v } : r))
-                    )
-                  }
-                  width="100%"
-                />
-              </Grid>
-              <Grid columns={{ minWidth: 180, max: 2, repeat: 'fit' }} gap={2} width="100%">
-                <TextInput
-                  label="Reference / Txn ID"
-                  placeholder="Optional"
-                  value={row.psp_ref}
-                  onChange={(v) =>
-                    setTenders((prev) =>
-                      prev.map((r, i) => (i === idx ? { ...r, psp_ref: v } : r))
-                    )
-                  }
-                  width="100%"
-                />
-                <Selector
-                  label="Customer (Credit/Khata)"
-                  placeholder="Optional"
-                  options={customers.map((c) => ({
-                    value: c.id,
-                    label: `${c.display_name} (${c.phone_e164 ?? 'no phone'})`,
-                  }))}
-                  value={row.customer_id || undefined}
-                  onChange={(v) =>
-                    setTenders((prev) =>
-                      prev.map((r, i) => (i === idx ? { ...r, customer_id: v } : r))
-                    )
-                  }
-                  width="100%"
-                />
-              </Grid>
-            </VStack>
-          </Card>
-        ))}
-        <Button
-          label="Add Another Tender"
-          variant="ghost"
-          size="sm"
-          icon={<Icon icon={Plus} size="sm" />}
-          onClick={() =>
-            setTenders((prev) => [
-              ...prev,
-              {
-                tender_type: activePaymentMethods[1]?.code ?? activePaymentMethods[0]?.code ?? 'CASH',
-                amountMajor: '0',
-                tipMajor: '0',
-                psp_ref: '',
-                customer_id: '',
-              },
-            ])
-          }
-        />
-      </FormDialog>
+        onClose={() => {
+          setPayInvoice(null);
+          setPayError(null);
+        }}
+        orderLabel={
+          payInvoice
+            ? `${payInvoice.invoice_number}${payInvoice.split_label ? ` (${payInvoice.split_label})` : ''}`
+            : 'Invoice'
+        }
+        outlet={outlet}
+        subtotalMinor={payInvoice?.taxable_minor ?? 0}
+        chargesMinor={0}
+        discountMinor={0}
+        roundOffMinor={payInvoice?.round_off_minor ?? 0}
+        taxBreakdown={payInvoice?.tax_breakdown ?? []}
+        grandTotalMinor={payInvoice?.total_minor ?? 0}
+        alreadyPaidMinor={payInvoice?.paid_minor ?? 0}
+        hasStagedItems={false}
+        guestPhone={payGuestPhone}
+        onChangeGuestPhone={setPayGuestPhone}
+        guestName={payGuestName}
+        onChangeGuestName={setPayGuestName}
+        customers={customers}
+        selectedCustomerId={payCustomerId}
+        onSelectCustomerId={setPayCustomerId}
+        paymentMethods={outlet?.payment_methods ?? []}
+        allowB2b={false}
+        isSettling={payMutation.isPending}
+        errorMessage={payError}
+        onConfirmSettle={(payload) => payMutation.mutate(payload)}
+      />
 
       <CancelKotItemDialog
         target={voidTarget}

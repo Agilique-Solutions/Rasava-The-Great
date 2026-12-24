@@ -5170,6 +5170,20 @@ pub async fn apply_order_charges(
     Ok(Json(detail))
 }
 
+pub async fn get_order_proforma(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(order_id): Path<Uuid>,
+) -> Result<Json<InvoiceReceiptDto>, DbError> {
+    get_invoice_receipt(
+        State(state),
+        headers,
+        Path(order_id),
+        Query(ReceiptQuery { proforma: true }),
+    )
+    .await
+}
+
 pub async fn get_invoice_receipt(
     State(state): State<AppState>,
     headers: HeaderMap,

@@ -10,7 +10,7 @@ use rasava_core::dto::{
     UpsertTaxGroupRequest,
 };
 use rasava_core::new_uuid_v7;
-use rasava_core::permissions::Permission;
+use rasava_core::permissions::{has_permission, Permission};
 use serde_json::Value;
 
 use crate::auth::load_auth_session;
@@ -1176,6 +1176,28 @@ pub async fn delete_printer(
     Ok(Json(serde_json::json!({ "deleted": true })))
 }
 
+fn require_print_job_access(session: &crate::auth::AuthSession) -> Result<(), DbError> {
+    let ok = [
+        Permission::SettingsManage,
+        Permission::PosOrder,
+        Permission::PosSettle,
+        Permission::KdsManage,
+    ]
+    .into_iter()
+    .any(|perm| {
+        has_permission(
+            session.staff.is_super_role,
+            &session.staff.role_permissions,
+            &session.staff.explicit_overrides,
+            perm,
+        )
+    });
+    if !ok {
+        return Err(DbError::Forbidden("missing print queue permission".into()));
+    }
+    Ok(())
+}
+
 pub async fn list_print_jobs(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1185,7 +1207,7 @@ pub async fn list_print_jobs(
         .db
         .read(move |conn| {
             let session = load_auth_session(conn, &headers, &secret)?;
-            session.require(Permission::SettingsManage)?;
+            require_print_job_access(&session)?;
             let mut stmt = conn.prepare(
                 "SELECT id, printer_id, job_kind, status, attempts, last_error, payload_json, created_at
                  FROM print_jobs ORDER BY created_at DESC LIMIT 50",
@@ -1221,7 +1243,7 @@ pub async fn retry_print_job(
         .db
         .write(move |conn| {
             let session = load_auth_session(conn, &headers, &secret)?;
-            session.require(Permission::SettingsManage)?;
+            require_print_job_access(&session)?;
             let updated = conn.execute(
                 "UPDATE print_jobs SET status = 'PENDING', attempts = 0, last_error = NULL WHERE id = ?1",
                 rusqlite::params![job_id],
@@ -1233,7 +1255,36 @@ pub async fn retry_print_job(
         })
         .await?;
     state.print_notify.notify_one();
+    state.emit_topics(&["settings", "print_jobs"], "PRINT_JOB_RETRIED", None, None, serde_json::json!({}));
     Ok(Json(serde_json::json!({ "requeued": true })))
+}
+
+pub async fn retry_all_failed_print_jobs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, DbError> {
+    let secret = state.jwt_secret.clone();
+    let count = state
+        .db
+        .write(move |conn| {
+            let session = load_auth_session(conn, &headers, &secret)?;
+            require_print_job_access(&session)?;
+            let updated = conn.execute(
+                "UPDATE print_jobs SET status = 'PENDING', attempts = 0, last_error = NULL WHERE status = 'FAILED'",
+                [],
+            )?;
+            Ok(updated)
+        })
+        .await?;
+    state.print_notify.notify_one();
+    state.emit_topics(
+        &["settings", "print_jobs"],
+        "PRINT_JOBS_RETRIED",
+        None,
+        None,
+        serde_json::json!({ "requeued": count }),
+    );
+    Ok(Json(serde_json::json!({ "requeued": count })))
 }
 
 pub async fn ack_print_job(
@@ -1247,7 +1298,7 @@ pub async fn ack_print_job(
         .db
         .write(move |conn| {
             let session = load_auth_session(conn, &headers, &secret)?;
-            session.require(Permission::SettingsManage)?;
+            require_print_job_access(&session)?;
             let status = if req.success { "PRINTED" } else { "FAILED" };
             let updated = conn.execute(
                 "UPDATE print_jobs SET status = ?2, attempts = attempts + 1, last_error = ?3 WHERE id = ?1",
@@ -1259,6 +1310,7 @@ pub async fn ack_print_job(
             Ok(())
         })
         .await?;
+    state.emit_topics(&["settings", "print_jobs"], "PRINT_JOB_ACK", None, None, serde_json::json!({}));
     Ok(Json(serde_json::json!({ "acknowledged": true })))
 }
 

@@ -87,6 +87,10 @@ export interface DashboardShellProps {
   activeRoute: WorkspaceRouteId;
   activeOrdersCount: number;
   activeKotsCount: number;
+  failedPrintJobsCount?: number;
+  onRetryFailedPrints?: () => void;
+  onDismissFailedPrints?: () => void;
+  isRetryingPrints?: boolean;
   onSelectRoute: (route: WorkspaceRouteId, channel?: string) => void;
   onOpenServerConfig: () => void;
   onSessionChanged: (next: LoginResponse) => void;
@@ -350,6 +354,10 @@ export function DashboardShell({
   activeRoute,
   activeOrdersCount,
   activeKotsCount,
+  failedPrintJobsCount = 0,
+  onRetryFailedPrints,
+  onDismissFailedPrints,
+  isRetryingPrints = false,
   onSelectRoute,
   onOpenServerConfig,
   onSessionChanged,
@@ -378,21 +386,54 @@ export function DashboardShell({
         window.rasavaElectron ? <WindowTitleBar surfaceMode="transparent" /> : undefined
       }
       banner={
-        wsStatus === 'disconnected' ? (
-          <Banner
-            status="warning"
-            container="section"
-            title="Live connection to Rasava Hub interrupted"
-            description={`Reconnecting to ${config.serverUrl}. Live table, order, and KDS updates will resume automatically.`}
-            endContent={
-              <Button
-                label="Switch Hub"
-                variant="ghost"
-                size="sm"
-                onClick={onOpenServerConfig}
+        wsStatus === 'disconnected' || failedPrintJobsCount > 0 ? (
+          <VStack gap={0} width="100%">
+            {wsStatus === 'disconnected' && (
+              <Banner
+                status="warning"
+                container="section"
+                title="Live connection to Rasava Hub interrupted"
+                description={`Reconnecting to ${config.serverUrl}. Live table, order, and KDS updates will resume automatically.`}
+                endContent={
+                  <Button
+                    label="Switch Hub"
+                    variant="ghost"
+                    size="sm"
+                    onClick={onOpenServerConfig}
+                  />
+                }
               />
-            }
-          />
+            )}
+            {failedPrintJobsCount > 0 && (
+              <Banner
+                status="error"
+                container="section"
+                title={`${failedPrintJobsCount} kitchen/bill print ${failedPrintJobsCount === 1 ? 'job' : 'jobs'} failed`}
+                description="Check thermal printer power/LAN connection and retry queued tickets."
+                endContent={
+                  <HStack gap={1.5}>
+                    {onDismissFailedPrints && (
+                      <Button
+                        label="Dismiss"
+                        variant="ghost"
+                        size="sm"
+                        onClick={onDismissFailedPrints}
+                      />
+                    )}
+                    {onRetryFailedPrints && (
+                      <Button
+                        label="Retry All"
+                        variant="secondary"
+                        size="sm"
+                        isLoading={isRetryingPrints}
+                        onClick={onRetryFailedPrints}
+                      />
+                    )}
+                  </HStack>
+                }
+              />
+            )}
+          </VStack>
         ) : undefined
       }
       sideNav={

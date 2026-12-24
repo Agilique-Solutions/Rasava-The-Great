@@ -135,6 +135,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/printers/{id}", put(settings::update_printer).delete(settings::delete_printer))
         .route("/printers/{id}/test-print", post(settings::test_print))
         .route("/print-jobs", get(settings::list_print_jobs))
+        .route("/print-jobs/retry-failed", post(settings::retry_all_failed_print_jobs))
         .route("/print-jobs/{id}/retry", post(settings::retry_print_job))
         .route("/print-jobs/{id}/ack", post(settings::ack_print_job))
         // Menu Catalog
@@ -174,6 +175,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/orders/{id}/cancel", post(orders::cancel_order))
         .route("/orders/{id}/reopen", post(orders::reopen_order))
         .route("/orders/{id}/settle", post(orders::settle_order))
+        .route("/orders/{id}/proforma", get(orders::get_order_proforma))
         .route("/orders/{id}/invoice", post(orders::create_invoice))
         .route("/orders/{id}/invoices/preview-split", post(orders::preview_split_invoices))
         .route("/orders/{id}/invoices/split", post(orders::split_invoices))

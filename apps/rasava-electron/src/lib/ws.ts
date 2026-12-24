@@ -42,6 +42,9 @@ export function useFloorEvents(serverUrl: string, enabled: boolean): WsConnectio
           const evt = JSON.parse(msg.data) as WsFloorEvent;
           for (const topic of evt.topics ?? []) {
             void queryClient.invalidateQueries({ queryKey: [topic] });
+            if (topic === 'print_jobs' || topic === 'settings') {
+              void queryClient.invalidateQueries({ queryKey: ['print-jobs'] });
+            }
           }
         } catch {
           // ignore malformed messages

@@ -850,7 +850,12 @@ export function PosCartWorkspace({
   });
 
   const splitBillMutation = useMutation({
-    mutationFn: async (payload: { split: BatchSplitMode; split_labels: string[] }) => {
+    mutationFn: async (payload: {
+      split: BatchSplitMode;
+      split_labels: string[];
+      supply_type?: 'B2C' | 'B2B';
+      buyer_tax_id?: string | null;
+    }) => {
       const targetOrderId = await ensureOrderAndFireStaged();
       const freshDetail = await rasavaApi.getOrderDetail(
         serverUrl,
@@ -865,7 +870,8 @@ export function PosCartWorkspace({
         {
           split: payload.split,
           doc_type: docType,
-          supply_type: 'B2C',
+          supply_type: payload.supply_type ?? 'B2C',
+          buyer_tax_id: payload.buyer_tax_id ?? null,
           split_labels: payload.split_labels,
           expected_order_version: freshDetail.version,
         },
@@ -889,6 +895,8 @@ export function PosCartWorkspace({
   const settleMutation = useMutation({
     mutationFn: async (payload: {
       customer_id?: string | null;
+      supply_type?: 'B2C' | 'B2B';
+      buyer_tax_id?: string | null;
       tenders: Array<{
         tender_type: string;
         amount_minor: number;
@@ -951,7 +959,8 @@ export function PosCartWorkspace({
           customer_id: t.customer_id ?? custId,
         })),
         doc_type: docType,
-        supply_type: 'B2C',
+        supply_type: payload.supply_type ?? 'B2C',
+        buyer_tax_id: payload.buyer_tax_id ?? null,
         bill_discount_minor: unbilledDiscount,
         expected_order_version: freshDetail.version,
       });
@@ -1048,6 +1057,51 @@ export function PosCartWorkspace({
     onError: (err) => setCancelError(err instanceof Error ? err.message : 'Unable to void item'),
   });
 
+  const discountMutation = useMutation({
+    mutationFn: (payload: { discountMinor: number; managerPin?: string }) =>
+      rasavaApi.applyDiscount(serverUrl, session.token, effectiveOrderId!, {
+        discount_minor: payload.discountMinor,
+        manager_pin: payload.managerPin,
+        expected_version: orderDetail?.version,
+      }),
+    onSuccess: () => {
+      invalidateFloorAndOrders(queryClient);
+      void queryClient.invalidateQueries({ queryKey: ['orders', 'detail'] });
+      toast({ body: 'Order discount updated.' });
+    },
+    onError: (err) =>
+      toast({
+        type: 'error',
+        body: err instanceof Error ? err.message : 'Unable to apply discount',
+      }),
+  });
+
+  const compItemMutation = useMutation({
+    mutationFn: (payload: {
+      item: OrderItemView;
+      isComplimentary: boolean;
+      reason: string;
+      managerPin?: string;
+    }) =>
+      rasavaApi.compItem(serverUrl, session.token, effectiveOrderId!, {
+        order_item_id: payload.item.id,
+        is_complimentary: payload.isComplimentary,
+        reason: payload.reason,
+        manager_pin: payload.managerPin,
+        expected_version: orderDetail?.version,
+      }),
+    onSuccess: () => {
+      invalidateFloorAndOrders(queryClient);
+      void queryClient.invalidateQueries({ queryKey: ['orders', 'detail'] });
+      toast({ body: 'Item complimentary status updated.' });
+    },
+    onError: (err) =>
+      toast({
+        type: 'error',
+        body: err instanceof Error ? err.message : 'Unable to update item comp status',
+      }),
+  });
+
   const toggleStockMutation = useMutation({
     mutationFn: (item: MenuItemDto) =>
       rasavaApi.toggleMenuAvailability(serverUrl, session.token, item.id, !item.is_available),
@@ -1139,6 +1193,26 @@ export function PosCartWorkspace({
     if (!printableInvoice) return;
     await handlePrintInvoiceById(printableInvoice.id);
   }, [handlePrintInvoiceById, printableInvoice]);
+
+  const handlePrintProforma = useCallback(async () => {
+    if (!effectiveOrderId) return;
+    try {
+      const receipt = await rasavaApi.getOrderProforma(
+        serverUrl,
+        session.token,
+        effectiveOrderId
+      );
+      await printHtmlOrPopup(
+        formatReceiptToHtml(receipt),
+        `Proforma ${receipt.order_number}`
+      );
+    } catch (err) {
+      toast({
+        type: 'error',
+        body: err instanceof Error ? err.message : 'Unable to print proforma check',
+      });
+    }
+  }, [effectiveOrderId, serverUrl, session.token, toast]);
 
   const unbilledEstimate = useMemo(
     () =>
@@ -1510,6 +1584,22 @@ export function PosCartWorkspace({
     },
     onPrintBill: printableInvoice ? () => void handlePrintExistingBill() : undefined,
     hasPrintableInvoice: Boolean(printableInvoice),
+    onPrintProforma: effectiveOrderId ? () => void handlePrintProforma() : undefined,
+    canApplyDiscount: hasPermission(session, 'pos.discount'),
+    onApplyDiscount: effectiveOrderId
+      ? (payload: { discountMinor: number; managerPin?: string }) =>
+          discountMutation.mutate(payload)
+      : undefined,
+    isApplyingDiscount: discountMutation.isPending,
+    onCompItem: effectiveOrderId
+      ? (payload: {
+          item: OrderItemView;
+          isComplimentary: boolean;
+          reason: string;
+          managerPin?: string;
+        }) => compItemMutation.mutate(payload)
+      : undefined,
+    isCompingItem: compItemMutation.isPending,
     onPrintInvoice: (invoiceId: string) => void handlePrintInvoiceById(invoiceId),
     onCancelInvoice: canCancelInvoice ? (invoiceId: string) => cancelInvoiceMutation.mutate(invoiceId) : undefined,
     cancellingInvoiceId: cancelInvoiceMutation.isPending ? cancelInvoiceMutation.variables ?? null : null,
@@ -1827,6 +1917,7 @@ export function PosCartWorkspace({
         selectedCustomerId={draftCustomerId}
         onSelectCustomerId={setDraftCustomerId}
         paymentMethods={outlet?.payment_methods ?? []}
+        allowB2b={!splitInvoiceTarget}
         isSettling={settleMutation.isPending}
         errorMessage={settleError}
         onConfirmSettle={(payload) => settleMutation.mutate(payload)}
@@ -1853,7 +1944,8 @@ export function PosCartWorkspace({
           return rasavaApi.previewSplitInvoices(serverUrl, session.token, effectiveOrderId, {
             split: payload.split,
             doc_type: docType,
-            supply_type: 'B2C',
+            supply_type: payload.supply_type ?? 'B2C',
+            buyer_tax_id: payload.buyer_tax_id ?? null,
             split_labels: payload.split_labels,
             expected_order_version: orderDetail?.version,
           });

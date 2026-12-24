@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
+import { CheckboxInput } from '@astryxdesign/core/CheckboxInput';
 import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
 import { Icon } from '@astryxdesign/core/Icon';
 import { HStack, Layout, LayoutContent, LayoutFooter, StackItem, VStack } from '@astryxdesign/core/Layout';
@@ -33,10 +34,14 @@ export interface SplitBillDialogProps {
   onPreviewSplit: (payload: {
     split: BatchSplitMode;
     split_labels: string[];
+    supply_type?: 'B2C' | 'B2B';
+    buyer_tax_id?: string | null;
   }) => Promise<SplitPreviewResponse>;
   onConfirmSplit: (payload: {
     split: BatchSplitMode;
     split_labels: string[];
+    supply_type?: 'B2C' | 'B2B';
+    buyer_tax_id?: string | null;
   }) => void;
 }
 
@@ -75,6 +80,8 @@ export function SplitBillDialog({
   const [preview, setPreview] = useState<SplitPreviewResponse | null>(null);
   const [isPreviewing, setIsPreviewing] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [isB2b, setIsB2b] = useState(false);
+  const [buyerTaxId, setBuyerTaxId] = useState('');
 
   useEffect(() => {
     if (!isOpen) return;
@@ -96,10 +103,15 @@ export function SplitBillDialog({
     setItemSplitState(initialMap);
     setPreview(null);
     setLocalError(null);
+    setIsB2b(false);
+    setBuyerTaxId('');
   }, [decimals, isOpen, minorScale, unbilledItems, unbilledTotalMinor]);
 
   const validationError = useMemo(() => {
     if (!isOpen) return null;
+    if (isB2b && !buyerTaxId.trim()) {
+      return 'Enter Buyer Tax ID (GSTIN / VAT ID) for B2B split invoices.';
+    }
     if (hasStagedItems) {
       if (splitMode === 'ITEMS' && unbilledItems.length === 0) {
         return 'Fire staged items to kitchen first to split by individual item, or use Equal / Percent / Amount.';
@@ -136,14 +148,16 @@ export function SplitBillDialog({
     const selectedCount = unbilledItems.reduce((cnt, it) => {
       const rem = (it.qty_thousandths - it.invoiced_qty_th) / 1000;
       const qty = itemSplitState[it.id]?.qty ?? rem;
-      return qty > 0 ? cnt + 1 : cnt;
+    return qty > 0 ? cnt + 1 : cnt;
     }, 0);
     if (selectedCount === 0) return 'Select at least 1 unbilled item quantity.';
     return null;
   }, [
     amountSharesStr,
+    buyerTaxId,
     equalParts,
     hasStagedItems,
+    isB2b,
     isOpen,
     itemSplitState,
     percentSharesStr,
@@ -151,12 +165,21 @@ export function SplitBillDialog({
     unbilledItems,
   ]);
 
-  const buildPayload = (): { split: BatchSplitMode; split_labels: string[] } => {
+  const buildPayload = (): {
+    split: BatchSplitMode;
+    split_labels: string[];
+    supply_type: 'B2C' | 'B2B';
+    buyer_tax_id: string | null;
+  } => {
+    const supply_type: 'B2C' | 'B2B' = isB2b ? 'B2B' : 'B2C';
+    const buyer_tax_id = isB2b ? buyerTaxId.trim() || null : null;
     if (splitMode === 'EQUAL') {
       const parts = Math.max(2, Math.min(20, equalParts));
       return {
         split: { mode: 'EQUAL', parts },
         split_labels: Array.from({ length: parts }, (_, i) => `Split ${i + 1}/${parts}`),
+        supply_type,
+        buyer_tax_id,
       };
     }
     if (splitMode === 'PERCENTAGES') {
@@ -167,6 +190,8 @@ export function SplitBillDialog({
       return {
         split: { mode: 'PERCENTAGES', bps_shares: pcts.map((p) => Math.round(p * 100)) },
         split_labels: pcts.map((p, i) => `Split ${i + 1} (${p}%)`),
+        supply_type,
+        buyer_tax_id,
       };
     }
     if (splitMode === 'AMOUNTS') {
@@ -177,6 +202,8 @@ export function SplitBillDialog({
       return {
         split: { mode: 'AMOUNTS', minor_shares: amts.map((a) => Math.round(a * minorScale)) },
         split_labels: amts.map((_, i) => `Split ${i + 1}`),
+        supply_type,
+        buyer_tax_id,
       };
     }
     const grouped = new Map<number, InvoiceLineSplitInput[]>();
@@ -197,6 +224,8 @@ export function SplitBillDialog({
     return {
       split: { mode: 'ITEMS', groups: entries.map((e) => e[1]) },
       split_labels: entries.map((e) => `Split ${e[0]}`),
+      supply_type,
+      buyer_tax_id,
     };
   };
 
@@ -410,6 +439,31 @@ export function SplitBillDialog({
                   )}
                 </VStack>
               )}
+
+              <VStack gap={1.5} width="100%">
+                <CheckboxInput
+                  label="Corporate / B2B Tax Invoices"
+                  value={isB2b}
+                  onChange={(checked) => {
+                    setIsB2b(checked);
+                    if (!checked) setBuyerTaxId('');
+                    setPreview(null);
+                  }}
+                />
+                {isB2b && (
+                  <TextInput
+                    label="Buyer Tax ID (GSTIN / VAT ID) *"
+                    placeholder="e.g. 27ABCDE1234F1Z5"
+                    value={buyerTaxId}
+                    onChange={(v) => {
+                      setBuyerTaxId(v);
+                      setPreview(null);
+                    }}
+                    isRequired
+                    width="100%"
+                  />
+                )}
+              </VStack>
 
               {validationError && (
                 <Banner status="warning" container="section" title={validationError} />

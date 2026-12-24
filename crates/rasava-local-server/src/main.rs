@@ -1580,6 +1580,10 @@ mod tests {
         let (st, detail_before) = call_json(&mut app, "GET", &format!("/orders/{order_id}"), Some(&token), None).await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(detail_before["preview_total_minor"], 35_700);
+        let (st, proforma) = call_json(&mut app, "GET", &format!("/orders/{order_id}/proforma"), Some(&token), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(proforma["is_proforma"], true);
+        assert_eq!(proforma["total_minor"], 35_700);
         let dal_oi_id = Uuid::parse_str(detail_before["items"][0]["id"].as_str().unwrap()).unwrap();
 
         // Duplicate item inside BatchSplitMode::Items must be rejected

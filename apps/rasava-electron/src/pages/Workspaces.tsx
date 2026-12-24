@@ -41,6 +41,7 @@ import {
   Trash2,
   UtensilsCrossed,
 } from 'lucide-react';
+import { SettlePaymentDialog } from '@/components/pos/SettlePaymentDialog';
 import { TableCard } from '@/components/tables/TableCard';
 import { FormDialog } from '@/components/ui/FormDialog';
 import { LogoLoading } from '@/components/ui/LogoLoading';
@@ -48,8 +49,10 @@ import { TablePagination } from '@/components/ui/TablePagination';
 import { WorkspaceHeader } from '@/components/ui/WorkspaceHeader';
 import { rasavaApi } from '@/lib/api';
 import { hasPermission } from '@/lib/permissions';
-import { getKotStatusDisplay } from '@/lib/presenters';
+import { getKotStatusDisplay, isCancelledInvoiceStatus } from '@/lib/presenters';
+import { formatReceiptToHtml, printHtmlOrPopup } from '@/lib/print';
 import type {
+  CustomerDto,
   FloorSectionDto,
   KdsTicketView,
   LoginResponse,
@@ -61,6 +64,7 @@ function invalidateFloorAndOrders(queryClient: ReturnType<typeof useQueryClient>
   void queryClient.invalidateQueries({ queryKey: ['tables'] });
   void queryClient.invalidateQueries({ queryKey: ['orders'] });
   void queryClient.invalidateQueries({ queryKey: ['kots'] });
+  void queryClient.invalidateQueries({ queryKey: ['customers'] });
 }
 
 // ===========================================================================
@@ -124,6 +128,36 @@ export function TablesWorkspace({
   const [editTableCode, setEditTableCode] = useState('');
   const [editTableCap, setEditTableCap] = useState(4);
   const [editTableSectionId, setEditTableSectionId] = useState('');
+
+  const [settleTableTarget, setSettleTableTarget] = useState<TableSummary | null>(null);
+  const [settleTableError, setSettleTableError] = useState<string | null>(null);
+  const [settleGuestName, setSettleGuestName] = useState('');
+  const [settleGuestPhone, setSettleGuestPhone] = useState('');
+  const [settleCustomerId, setSettleCustomerId] = useState<string | null>(null);
+
+  const { data: settleOrderDetail } = useQuery({
+    queryKey: ['orders', 'detail', serverUrl, settleTableTarget?.active_order_id],
+    queryFn: () =>
+      rasavaApi.getOrderDetail(
+        serverUrl,
+        session.token,
+        settleTableTarget!.active_order_id!
+      ),
+    enabled: Boolean(settleTableTarget?.active_order_id),
+  });
+
+  const { data: settleCustomers = [] } = useQuery<CustomerDto[]>({
+    queryKey: ['customers', serverUrl],
+    queryFn: () => rasavaApi.listCustomers(serverUrl, session.token),
+    enabled: Boolean(settleTableTarget),
+  });
+
+  useEffect(() => {
+    if (!settleOrderDetail) return;
+    setSettleGuestName(settleOrderDetail.guest_name ?? '');
+    setSettleGuestPhone(settleOrderDetail.guest_phone ?? '');
+    setSettleCustomerId(settleOrderDetail.customer_id ?? null);
+  }, [settleOrderDetail]);
 
   const { data: sections = [] } = useQuery({
     queryKey: ['tables', 'sections', serverUrl],
@@ -257,6 +291,82 @@ export function TablesWorkspace({
     },
     onError: (err) =>
       toast({ type: 'error', body: err instanceof Error ? err.message : 'Generate bill failed' }),
+  });
+
+  const settleTableMutation = useMutation({
+    mutationFn: async (payload: {
+      customer_id?: string | null;
+      supply_type?: 'B2C' | 'B2B';
+      buyer_tax_id?: string | null;
+      tenders: Array<{
+        tender_type: string;
+        amount_minor: number;
+        tendered_minor?: number;
+        tip_minor: number;
+        psp_ref?: string;
+        customer_id?: string | null;
+      }>;
+    }) => {
+      if (!settleTableTarget?.active_order_id) {
+        throw new Error('No active order linked to table');
+      }
+      let fresh = await rasavaApi.getOrderDetail(
+        serverUrl,
+        session.token,
+        settleTableTarget.active_order_id
+      );
+      const custId = payload.customer_id ?? fresh.customer_id ?? settleCustomerId ?? null;
+      if (custId && custId !== fresh.customer_id) {
+        await rasavaApi.updateOrderGuest(serverUrl, session.token, fresh.id, {
+          customer_id: custId,
+          guest_name: settleGuestName.trim() || fresh.guest_name,
+          guest_phone: settleGuestPhone.trim() || fresh.guest_phone,
+          expected_version: fresh.version,
+        });
+        fresh = await rasavaApi.getOrderDetail(serverUrl, session.token, fresh.id);
+      }
+      const docType = outlet?.tax_enabled === false ? 'BILL_OF_SUPPLY' : 'TAX_INVOICE';
+      return rasavaApi.settleOrder(serverUrl, session.token, fresh.id, {
+        tenders: payload.tenders.map((t) => ({
+          ...t,
+          idempotency_key: crypto.randomUUID(),
+          customer_id: t.customer_id ?? custId,
+        })),
+        doc_type: docType,
+        supply_type: payload.supply_type ?? 'B2C',
+        buyer_tax_id: payload.buyer_tax_id ?? null,
+        bill_discount_minor: fresh.preview_discount_minor ?? fresh.discount_minor ?? 0,
+        expected_order_version: fresh.version,
+      });
+    },
+    onSuccess: async (res) => {
+      setSettleTableTarget(null);
+      setSettleTableError(null);
+      invalidateFloorAndOrders(queryClient);
+      if (res.primary_invoice_id) {
+        try {
+          const receipt = await rasavaApi.getInvoiceReceipt(
+            serverUrl,
+            session.token,
+            res.primary_invoice_id
+          );
+          await printHtmlOrPopup(formatReceiptToHtml(receipt), `Receipt ${receipt.invoice_number}`);
+        } catch {
+          // ignore print failure
+        }
+      }
+      toast({
+        body:
+          res.order_status === 'CLOSED'
+            ? 'Table settled and vacated.'
+            : 'Payment recorded on table.',
+      });
+    },
+    onError: (err) => {
+      const msg = err instanceof Error ? err.message : 'Unable to settle table';
+      setSettleTableError(msg);
+      toast({ type: 'error', body: msg });
+    },
   });
 
   const transferMutation = useMutation({
@@ -519,6 +629,13 @@ export function TablesWorkspace({
                         setEditPartyNotes('');
                       }}
                       onGenerateBill={(t) => generateBillMutation.mutate(t)}
+                      onSettleTable={(t) => {
+                        setSettleTableError(null);
+                        setSettleGuestName(t.guest_name ?? '');
+                        setSettleGuestPhone(t.guest_phone ?? '');
+                        setSettleCustomerId(null);
+                        setSettleTableTarget(t);
+                      }}
                       onOpenOrder={onNavigatePosOrder}
                       onOpenBilling={onNavigateOrderBilling}
                       onTransfer={(t) => {
@@ -886,6 +1003,79 @@ export function TablesWorkspace({
           />
         )}
       </FormDialog>
+
+      <SettlePaymentDialog
+        isOpen={Boolean(settleTableTarget)}
+        onClose={() => {
+          setSettleTableTarget(null);
+          setSettleTableError(null);
+        }}
+        orderLabel={
+          settleTableTarget
+            ? `Table ${settleTableTarget.table_code}${settleOrderDetail ? ` · ${settleOrderDetail.order_number}` : ''}`
+            : 'Table'
+        }
+        outlet={outlet}
+        subtotalMinor={(() => {
+          if (!settleOrderDetail) return settleTableTarget?.running_total_minor ?? 0;
+          if (settleOrderDetail.preview_total_minor > 0) {
+            return settleOrderDetail.preview_subtotal_minor;
+          }
+          const activeInvs = settleOrderDetail.invoices.filter(
+            (i) => i.doc_type !== 'CREDIT_NOTE' && !isCancelledInvoiceStatus(i.status)
+          );
+          return activeInvs.reduce((s, inv) => s + inv.taxable_minor, 0);
+        })()}
+        chargesMinor={
+          settleOrderDetail && settleOrderDetail.preview_total_minor > 0
+            ? settleOrderDetail.preview_charges_minor
+            : 0
+        }
+        discountMinor={
+          settleOrderDetail && settleOrderDetail.preview_total_minor > 0
+            ? (settleOrderDetail.preview_discount_minor ?? settleOrderDetail.discount_minor)
+            : 0
+        }
+        roundOffMinor={(() => {
+          if (!settleOrderDetail) return 0;
+          if (settleOrderDetail.preview_total_minor > 0) {
+            return settleOrderDetail.preview_round_off_minor ?? 0;
+          }
+          const activeInvs = settleOrderDetail.invoices.filter(
+            (i) => i.doc_type !== 'CREDIT_NOTE' && !isCancelledInvoiceStatus(i.status)
+          );
+          return activeInvs.reduce((s, inv) => s + inv.round_off_minor, 0);
+        })()}
+        taxBreakdown={(() => {
+          if (!settleOrderDetail) return [];
+          if (settleOrderDetail.preview_total_minor > 0) {
+            return settleOrderDetail.preview_tax_breakdown;
+          }
+          const activeInvs = settleOrderDetail.invoices.filter(
+            (i) => i.doc_type !== 'CREDIT_NOTE' && !isCancelledInvoiceStatus(i.status)
+          );
+          return activeInvs.flatMap((inv) => inv.tax_breakdown ?? []);
+        })()}
+        grandTotalMinor={
+          settleOrderDetail
+            ? (settleOrderDetail.invoiced_total_minor ?? 0) + settleOrderDetail.preview_total_minor
+            : (settleTableTarget?.running_total_minor ?? 0)
+        }
+        alreadyPaidMinor={settleOrderDetail?.paid_total_minor ?? 0}
+        hasStagedItems={false}
+        guestPhone={settleGuestPhone}
+        onChangeGuestPhone={setSettleGuestPhone}
+        guestName={settleGuestName}
+        onChangeGuestName={setSettleGuestName}
+        customers={settleCustomers}
+        selectedCustomerId={settleCustomerId}
+        onSelectCustomerId={setSettleCustomerId}
+        paymentMethods={outlet?.payment_methods ?? []}
+        allowB2b
+        isSettling={settleTableMutation.isPending}
+        errorMessage={settleTableError}
+        onConfirmSettle={(payload) => settleTableMutation.mutate(payload)}
+      />
     </>
   );
 }

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
+import { CheckboxInput } from '@astryxdesign/core/CheckboxInput';
 import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
 import { Divider } from '@astryxdesign/core/Divider';
 import { Icon } from '@astryxdesign/core/Icon';
@@ -50,10 +51,13 @@ export interface SettlePaymentDialogProps {
   selectedCustomerId?: string | null;
   onSelectCustomerId?: (customerId: string | null) => void;
   paymentMethods: PaymentMethodDto[];
+  allowB2b?: boolean;
   isSettling: boolean;
   errorMessage?: string | null;
   onConfirmSettle: (payload: {
     customer_id?: string | null;
+    supply_type?: 'B2C' | 'B2B';
+    buyer_tax_id?: string | null;
     tenders: Array<{
       tender_type: string;
       amount_minor: number;
@@ -86,6 +90,7 @@ export function SettlePaymentDialog({
   selectedCustomerId = null,
   onSelectCustomerId,
   paymentMethods,
+  allowB2b = true,
   isSettling,
   errorMessage,
   onConfirmSettle,
@@ -142,6 +147,8 @@ export function SettlePaymentDialog({
   const [tipMajor, setTipMajor] = useState<number>(0);
   const [cashTendered, setCashTendered] = useState<number | undefined>(undefined);
   const [splits, setSplits] = useState<SettleSplitTenderDraft[]>([]);
+  const [isB2b, setIsB2b] = useState(false);
+  const [buyerTaxId, setBuyerTaxId] = useState('');
 
   useEffect(() => {
     if (!isOpen) return;
@@ -152,6 +159,8 @@ export function SettlePaymentDialog({
     setSingleRef('');
     setTipMajor(0);
     setCashTendered(undefined);
+    setIsB2b(false);
+    setBuyerTaxId('');
     const half = Math.round(balanceDueMinor / 2) / scale;
     const rest = Number(((balanceDueMinor - Math.round(balanceDueMinor / 2)) / scale).toFixed(decimals));
     setSplits([
@@ -260,19 +269,29 @@ export function SettlePaymentDialog({
   const cashDeltaMajor =
     cashTendered !== undefined ? Number((cashTendered - balanceDueMajor).toFixed(decimals)) : 0;
 
+  const b2bValid = !allowB2b || !isB2b || buyerTaxId.trim().length > 0;
+
   const canConfirm =
     !isSettling &&
     splitValid &&
     singleRefValid &&
     cashValid &&
     hasValidCustomer &&
+    b2bValid &&
     !creditValidationError;
 
   const handleConfirm = () => {
     const custId = matchedCustomer?.id ?? selectedCustomerId ?? null;
+    const supplyFields = allowB2b
+      ? {
+          supply_type: (isB2b ? 'B2B' : 'B2C') as 'B2C' | 'B2B',
+          buyer_tax_id: isB2b ? buyerTaxId.trim() || null : null,
+        }
+      : {};
     if (balanceDueMinor === 0) {
       onConfirmSettle({
         customer_id: custId,
+        ...supplyFields,
         tenders: [],
       });
       return;
@@ -280,6 +299,7 @@ export function SettlePaymentDialog({
     if (mode === 'split') {
       onConfirmSettle({
         customer_id: custId,
+        ...supplyFields,
         tenders: splits.map((s) => {
           const amt = Math.round(s.amountMajor * scale);
           const isCash = s.tenderType.toUpperCase().includes('CASH');
@@ -300,6 +320,7 @@ export function SettlePaymentDialog({
       : undefined;
     onConfirmSettle({
       customer_id: custId,
+      ...supplyFields,
       tenders: [
         {
           tender_type: singleMethod,
@@ -704,6 +725,28 @@ export function SettlePaymentDialog({
                           container="section"
                           title="Credit check"
                           description={creditValidationError}
+                        />
+                      )}
+                    </VStack>
+                  )}
+                  {allowB2b && (
+                    <VStack gap={1.5} width="100%">
+                      <CheckboxInput
+                        label="Corporate / B2B Tax Invoice"
+                        value={isB2b}
+                        onChange={(checked) => {
+                          setIsB2b(checked);
+                          if (!checked) setBuyerTaxId('');
+                        }}
+                      />
+                      {isB2b && (
+                        <TextInput
+                          label="Buyer Tax ID (GSTIN / VAT ID) *"
+                          placeholder="e.g. 27ABCDE1234F1Z5"
+                          value={buyerTaxId}
+                          onChange={setBuyerTaxId}
+                          isRequired
+                          width="100%"
                         />
                       )}
                     </VStack>

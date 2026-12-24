@@ -10,6 +10,7 @@ import { Heading, Text } from '@astryxdesign/core/Text';
 import {
   ArrowRightLeft,
   CheckCircle2,
+  CreditCard,
   FileText,
   Link2,
   LogOut,
@@ -37,6 +38,7 @@ export interface TableCardProps {
   onSeat: (table: TableSummary) => void;
   onEditParty: (table: TableSummary) => void;
   onGenerateBill: (table: TableSummary) => void;
+  onSettleTable?: (table: TableSummary) => void;
   onOpenOrder: (orderId: string) => void;
   onOpenBilling: (orderId: string) => void;
   onTransfer: (table: TableSummary) => void;
@@ -58,6 +60,7 @@ export function TableCard({
   onSeat,
   onEditParty,
   onGenerateBill,
+  onSettleTable,
   onOpenOrder,
   onOpenBilling,
   onTransfer,
@@ -178,6 +181,20 @@ export function TableCard({
       });
     }
 
+    if (
+      onSettleTable &&
+      table.active_order_id &&
+      (statusKey === 'billed' || table.running_total_minor > 0) &&
+      hasPermission(session, 'pos.settle')
+    ) {
+      items.push({
+        id: 'settle-table',
+        label: 'Settle & Vacate',
+        icon: <Icon icon={CreditCard} size="sm" />,
+        onClick: () => onSettleTable(table),
+      });
+    }
+
     if (statusKey === 'in_kitchen') {
       items.push({
         id: 'mark-served',
@@ -235,6 +252,7 @@ export function TableCard({
     onOpenOrder,
     onReopen,
     onSeat,
+    onSettleTable,
     onTransfer,
     onUnmerge,
     onVacate,

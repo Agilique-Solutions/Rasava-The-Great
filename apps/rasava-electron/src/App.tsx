@@ -203,6 +203,44 @@ export function App() {
     enabled: isAuthenticated,
   });
 
+  const { data: printJobs = [] } = useQuery({
+    queryKey: ['print-jobs', serverUrl],
+    queryFn: () => rasavaApi.listPrintJobs(serverUrl, token),
+    enabled: isAuthenticated,
+    refetchInterval: 20_000,
+  });
+  const [isRetryingPrints, setIsRetryingPrints] = useState(false);
+  const failedPrintJobs = useMemo(
+    () => printJobs.filter((j) => j.status === 'FAILED'),
+    [printJobs]
+  );
+
+  const handleRetryFailedPrints = useCallback(async () => {
+    if (!serverUrl || !token) return;
+    setIsRetryingPrints(true);
+    try {
+      await rasavaApi.retryAllFailedPrintJobs(serverUrl, token);
+      await queryClient.invalidateQueries({ queryKey: ['print-jobs'] });
+    } finally {
+      setIsRetryingPrints(false);
+    }
+  }, [queryClient, serverUrl, token]);
+
+  const handleDismissFailedPrints = useCallback(async () => {
+    if (!serverUrl || !token || failedPrintJobs.length === 0) return;
+    await Promise.all(
+      failedPrintJobs.map((j) =>
+        rasavaApi
+          .ackPrintJob(serverUrl, token, j.id, {
+            success: true,
+            error: 'Dismissed from floor alert',
+          })
+          .catch(() => undefined)
+      )
+    );
+    await queryClient.invalidateQueries({ queryKey: ['print-jobs'] });
+  }, [failedPrintJobs, queryClient, serverUrl, token]);
+
   const activeOrdersCount = useMemo(
     () => orders.filter((o) => !['CLOSED', 'CANCELLED'].includes(o.status)).length,
     [orders]
@@ -384,6 +422,10 @@ export function App() {
           activeRoute={activeRoute}
           activeOrdersCount={activeOrdersCount}
           activeKotsCount={activeKotsCount}
+          failedPrintJobsCount={failedPrintJobs.length}
+          isRetryingPrints={isRetryingPrints}
+          onRetryFailedPrints={() => void handleRetryFailedPrints()}
+          onDismissFailedPrints={() => void handleDismissFailedPrints()}
           onSelectRoute={(r, channel) => {
             setActiveRoute(r);
             if (r === 'pos' && channel) {

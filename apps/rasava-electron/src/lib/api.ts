@@ -306,7 +306,26 @@ export const rasavaApi = {
   listPrintJobs: (serverUrl: string, token: string) =>
     apiRequest<PrintJobView[]>(serverUrl, '/print-jobs', { token }),
   retryPrintJob: (serverUrl: string, token: string, id: string) =>
-    apiRequest<PrintJobView>(serverUrl, `/print-jobs/${id}/retry`, { method: 'POST', token }),
+    apiRequest<{ requeued: boolean }>(serverUrl, `/print-jobs/${id}/retry`, {
+      method: 'POST',
+      token,
+    }),
+  retryAllFailedPrintJobs: (serverUrl: string, token: string) =>
+    apiRequest<{ requeued: number }>(serverUrl, '/print-jobs/retry-failed', {
+      method: 'POST',
+      token,
+    }),
+  ackPrintJob: (
+    serverUrl: string,
+    token: string,
+    id: string,
+    body: { success: boolean; error?: string }
+  ) =>
+    apiRequest<{ acknowledged: boolean }>(serverUrl, `/print-jobs/${id}/ack`, {
+      method: 'POST',
+      token,
+      body,
+    }),
 
   // Floor sections & dining tables
   listFloorSections: (serverUrl: string, token: string) =>
@@ -731,6 +750,8 @@ export const rasavaApi = {
     }),
   listInvoices: (serverUrl: string, token: string) =>
     apiRequest<OrderInvoiceSummary[]>(serverUrl, '/invoices', { token }),
+  getOrderProforma: (serverUrl: string, token: string, orderId: string) =>
+    apiRequest<InvoiceReceiptDto>(serverUrl, `/orders/${orderId}/proforma`, { token }),
   getInvoiceReceipt: (serverUrl: string, token: string, invoiceId: string, proforma = false) =>
     apiRequest<InvoiceReceiptDto>(
       serverUrl,

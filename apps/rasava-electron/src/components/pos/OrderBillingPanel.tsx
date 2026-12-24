@@ -19,8 +19,10 @@ import {
 } from '@astryxdesign/core/Layout';
 import { List, ListItem } from '@astryxdesign/core/List';
 import { Link } from '@astryxdesign/core/Link';
+import { NumberInput } from '@astryxdesign/core/NumberInput';
 import { Popover } from '@astryxdesign/core/Popover';
 import type { ResizableProps, ResizableRegion } from '@astryxdesign/core/Resizable';
+import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
 import { Text } from '@astryxdesign/core/Text';
 import { TextArea } from '@astryxdesign/core/TextArea';
 import { TextInput } from '@astryxdesign/core/TextInput';
@@ -28,8 +30,11 @@ import {
   Ban,
   ChevronDown,
   CreditCard,
+  FileText,
   Flame,
+  Gift,
   Minus,
+  Percent,
   Plus,
   Printer,
   Receipt,
@@ -114,6 +119,17 @@ export interface OrderBillingPanelProps {
   onSettleInvoice?: (invoice: OrderInvoiceSummary) => void;
   onPrintBill?: () => void;
   hasPrintableInvoice?: boolean;
+  onPrintProforma?: () => void;
+  canApplyDiscount?: boolean;
+  onApplyDiscount?: (payload: { discountMinor: number; managerPin?: string }) => void;
+  isApplyingDiscount?: boolean;
+  onCompItem?: (payload: {
+    item: OrderItemView;
+    isComplimentary: boolean;
+    reason: string;
+    managerPin?: string;
+  }) => void;
+  isCompingItem?: boolean;
   onPrintInvoice?: (invoiceId: string) => void;
   onCancelInvoice?: (invoiceId: string) => void;
   cancellingInvoiceId?: string | null;
@@ -175,6 +191,12 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
   onSettleInvoice,
   onPrintBill,
   hasPrintableInvoice = false,
+  onPrintProforma,
+  canApplyDiscount = false,
+  onApplyDiscount,
+  isApplyingDiscount = false,
+  onCompItem,
+  isCompingItem = false,
   onPrintInvoice,
   onCancelInvoice,
   cancellingInvoiceId = null,
@@ -195,6 +217,13 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
   const [customerLookupQuery, setCustomerLookupQuery] = useState('');
   const [matchedCustomer, setMatchedCustomer] = useState<CustomerDto | null>(null);
   const [isOrderNoteOpen, setIsOrderNoteOpen] = useState(false);
+  const [isDiscountOpen, setIsDiscountOpen] = useState(false);
+  const [discountMode, setDiscountMode] = useState<'PERCENT' | 'FIXED'>('PERCENT');
+  const [discountValue, setDiscountValue] = useState<number | undefined>(undefined);
+  const [discountPin, setDiscountPin] = useState('');
+  const [compingLineKey, setCompingLineKey] = useState<string | null>(null);
+  const [compReason, setCompReason] = useState('');
+  const [compPin, setCompPin] = useState('');
 
   useEffect(() => {
     if (!orderDetail?.customer_id) {
@@ -384,7 +413,13 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
     isSettling ||
     isPlacingUnpaid ||
     isReopening ||
+    isApplyingDiscount ||
+    isCompingItem ||
     Boolean(cancellingInvoiceId);
+  const scale = 10 ** (dec ?? 2);
+  const hasFiredUnbilled = activeFiredItems.some(
+    (it) => it.qty_thousandths > it.invoiced_qty_th
+  );
 
   const renderSectionHeader = (
     sectionKey: string,
@@ -756,6 +791,121 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
                 />
               </Popover>
 
+              {onApplyDiscount && canApplyDiscount && orderDetail && !isBilledLocked && firedSubtotalMinor > 0 && (
+                <Popover
+                  isOpen={isDiscountOpen}
+                  onOpenChange={(open) => {
+                    setIsDiscountOpen(open);
+                    if (open) {
+                      setDiscountMode('FIXED');
+                      setDiscountValue(
+                        discountMinor > 0
+                          ? Number((discountMinor / scale).toFixed(dec ?? 2))
+                          : undefined
+                      );
+                      setDiscountPin('');
+                    }
+                  }}
+                  placement="below"
+                  alignment="end"
+                  presentation="adaptive"
+                  width={290}
+                  padding={3}
+                  label="Order Discount"
+                  content={
+                    <VStack gap={2} width="100%">
+                      <Text type="label" size="xsm" color="secondary" weight="semibold">
+                        ORDER DISCOUNT
+                      </Text>
+                      <SegmentedControl
+                        label="Discount type"
+                        value={discountMode}
+                        onChange={(v) => {
+                          setDiscountMode(v as 'PERCENT' | 'FIXED');
+                          setDiscountValue(undefined);
+                        }}
+                        size="sm"
+                        layout="fill"
+                      >
+                        <SegmentedControlItem value="PERCENT" label="Percent %" />
+                        <SegmentedControlItem value="FIXED" label={`Amount (${sym ?? '₹'})`} />
+                      </SegmentedControl>
+                      {discountMode === 'PERCENT' && (
+                        <HStack gap={1} wrap="wrap">
+                          {[5, 10, 15, 20].map((pct) => (
+                            <Button
+                              key={pct}
+                              label={`${pct}%`}
+                              variant={discountValue === pct ? 'secondary' : 'ghost'}
+                              size="sm"
+                              onClick={() => setDiscountValue(pct)}
+                            />
+                          ))}
+                        </HStack>
+                      )}
+                      <NumberInput
+                        label={discountMode === 'PERCENT' ? 'Discount %' : `Amount (${sym ?? '₹'})`}
+                        value={discountValue}
+                        min={0}
+                        max={discountMode === 'PERCENT' ? 100 : undefined}
+                        onChange={setDiscountValue}
+                        width="100%"
+                      />
+                      <TextInput
+                        label="Manager PIN"
+                        isOptional
+                        type="password"
+                        placeholder="If required by role"
+                        value={discountPin}
+                        onChange={setDiscountPin}
+                        size="sm"
+                        width="100%"
+                      />
+                      <HStack justify="between" width="100%" gap={1.5}>
+                        <Button
+                          label="Clear"
+                          variant="ghost"
+                          size="sm"
+                          isDisabled={isApplyingDiscount}
+                          onClick={() => {
+                            onApplyDiscount({
+                              discountMinor: 0,
+                              managerPin: discountPin.trim() || undefined,
+                            });
+                            setIsDiscountOpen(false);
+                          }}
+                        />
+                        <Button
+                          label="Apply"
+                          variant="primary"
+                          size="sm"
+                          isLoading={isApplyingDiscount}
+                          onClick={() => {
+                            const rawVal = discountValue ?? 0;
+                            const computedMinor =
+                              discountMode === 'PERCENT'
+                                ? Math.round((firedSubtotalMinor * Math.min(100, Math.max(0, rawVal))) / 100)
+                                : Math.max(0, Math.round(rawVal * scale));
+                            onApplyDiscount({
+                              discountMinor: Math.min(firedSubtotalMinor, computedMinor),
+                              managerPin: discountPin.trim() || undefined,
+                            });
+                            setIsDiscountOpen(false);
+                          }}
+                        />
+                      </HStack>
+                    </VStack>
+                  }
+                >
+                  <IconButton
+                    icon={<Icon icon={Percent} size="sm" />}
+                    label="Apply order discount"
+                    variant={discountMinor > 0 ? 'secondary' : 'ghost'}
+                    size="sm"
+                  />
+                </Popover>
+              )}
+
               <Popover
                 isOpen={isOrderNoteOpen}
                 onOpenChange={setIsOrderNoteOpen}
@@ -943,6 +1093,79 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
                               }
                               endContent={
                                 <HStack gap={1} vAlign="center" style={{ flexShrink: 0 }}>
+                                  {onCompItem &&
+                                    canApplyDiscount &&
+                                    !isBilledLocked &&
+                                    line.qty_thousandths > line.invoiced_qty_th && (
+                                      <Popover
+                                        isOpen={compingLineKey === `${group.kotId}:${line.id}`}
+                                        onOpenChange={(open) => {
+                                          if (open) {
+                                            setCompingLineKey(`${group.kotId}:${line.id}`);
+                                            setCompReason(line.complimentary_reason ?? '');
+                                            setCompPin('');
+                                          } else if (compingLineKey === `${group.kotId}:${line.id}`) {
+                                            setCompingLineKey(null);
+                                          }
+                                        }}
+                                        placement="below"
+                                        alignment="end"
+                                        presentation="adaptive"
+                                        width={260}
+                                        padding={3}
+                                        label={`Complimentary status for ${line.name}`}
+                                        content={
+                                          <VStack gap={2} width="100%">
+                                            <Text type="label" size="xsm" color="secondary" weight="semibold">
+                                              {line.is_complimentary ? 'REMOVE COMPLIMENTARY' : 'MARK COMPLIMENTARY'}
+                                            </Text>
+                                            <TextInput
+                                              label="Reason"
+                                              isOptional
+                                              placeholder="e.g. Guest recovery..."
+                                              value={compReason}
+                                              onChange={setCompReason}
+                                              size="sm"
+                                              width="100%"
+                                            />
+                                            <TextInput
+                                              label="Manager PIN"
+                                              isOptional
+                                              type="password"
+                                              placeholder="If required"
+                                              value={compPin}
+                                              onChange={setCompPin}
+                                              size="sm"
+                                              width="100%"
+                                            />
+                                            <HStack justify="end" width="100%">
+                                              <Button
+                                                label={line.is_complimentary ? 'Uncomp' : 'Mark Comp'}
+                                                variant="primary"
+                                                size="sm"
+                                                isLoading={isCompingItem}
+                                                onClick={() => {
+                                                  onCompItem({
+                                                    item: line,
+                                                    isComplimentary: !line.is_complimentary,
+                                                    reason: compReason.trim() || 'POS complimentary adjustment',
+                                                    managerPin: compPin.trim() || undefined,
+                                                  });
+                                                  setCompingLineKey(null);
+                                                }}
+                                              />
+                                            </HStack>
+                                          </VStack>
+                                        }
+                                      >
+                                        <IconButton
+                                          icon={<Icon icon={Gift} size="xsm" />}
+                                          label={line.is_complimentary ? `Uncomp ${line.name}` : `Comp ${line.name}`}
+                                          variant={line.is_complimentary ? 'secondary' : 'ghost'}
+                                          size="sm"
+                                        />
+                                      </Popover>
+                                    )}
                                   <HStack
                                     gap={0}
                                     vAlign="center"
@@ -1166,6 +1389,16 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
                         onClick={onOpenSplitDialog}
                       />
                     )}
+                    {onPrintProforma && hasFiredUnbilled && !isBilledLocked && (
+                      <IconButton
+                        icon={<Icon icon={FileText} size="sm" />}
+                        label="Print Proforma Check"
+                        variant="secondary"
+                        size="md"
+                        isDisabled={isBusy}
+                        onClick={onPrintProforma}
+                      />
+                    )}
                     {onPrintBill && hasPrintableInvoice && (
                       <IconButton
                         icon={<Icon icon={Printer} size="sm" />}
@@ -1226,6 +1459,16 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
                   </HStack>
 
                   <HStack gap={1.5} width="100%" wrap="wrap">
+                    {onPrintProforma && hasFiredUnbilled && !isBilledLocked && (
+                      <IconButton
+                        icon={<Icon icon={FileText} size="sm" />}
+                        label="Print Proforma Check"
+                        variant="secondary"
+                        size="md"
+                        isDisabled={isBusy}
+                        onClick={onPrintProforma}
+                      />
+                    )}
                     {onPrintBill && hasPrintableInvoice && (
                       <IconButton
                         icon={<Icon icon={Printer} size="sm" />}
