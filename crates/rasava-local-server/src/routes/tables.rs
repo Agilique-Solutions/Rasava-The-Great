@@ -41,7 +41,7 @@ pub fn seat_table_order_tx(
     expected_version: Option<i64>,
     business_date: &str,
     now_iso: &str,
-) -> Result<(String, String), DbError> {
+) -> Result<(String, String, bool), DbError> {
     let (table_status, cur_version, merged_into): (String, i64, Option<String>) = tx
         .query_row(
             "SELECT status, version, merged_into_id FROM dining_tables WHERE id = ?1",
@@ -68,6 +68,15 @@ pub fn seat_table_order_tx(
     let order_id = new_uuid_v7().to_string();
     let seq = next_counter(tx, "order_seq")?;
     let order_number = format!("ORD-{}-{:05}", outlet.outlet_code, seq);
+    let (resolved_customer_id, customer_created) =
+        crate::routes::customers::resolve_or_upsert_customer(
+            tx,
+            customer_id,
+            guest_phone,
+            guest_name,
+            None,
+            now_iso,
+        )?;
 
     tx.execute(
         "INSERT INTO orders (
@@ -78,7 +87,7 @@ pub fn seat_table_order_tx(
             order_id,
             business_date,
             table_id,
-            customer_id.map(|c| c.to_string()),
+            resolved_customer_id,
             order_number,
             pax.max(1),
             guest_name.map(str::trim).filter(|s| !s.is_empty()),
@@ -93,7 +102,7 @@ pub fn seat_table_order_tx(
         "UPDATE dining_tables SET status = 'OCCUPIED', version = version + 1, updated_at = ?2 WHERE id = ?1",
         rusqlite::params![table_id, now_iso],
     )?;
-    Ok((order_id, order_number))
+    Ok((order_id, order_number, customer_created))
 }
 
 pub async fn list_sections(
@@ -416,7 +425,7 @@ pub async fn seat_table(
     let utc_now = state.adjusted_utc_now();
     let now_iso = utc_now.to_rfc3339();
     let table_id = id.to_string();
-    let (order_id, order_number) = state
+    let (order_id, order_number, customer_created) = state
         .db
         .write(move |conn| {
             let session = load_auth_session(conn, &headers, &secret)?;
@@ -444,8 +453,13 @@ pub async fn seat_table(
         .await?;
 
     let order_uuid = Uuid::parse_str(&order_id).ok();
+    let topics: &[&str] = if customer_created {
+        &["tables", "orders", "customers"]
+    } else {
+        &["tables", "orders"]
+    };
     state.emit_topics(
-        &["tables", "orders"],
+        topics,
         "TABLE_SEATED",
         order_uuid,
         Some(id),
@@ -930,8 +944,9 @@ pub async fn edit_party(
     Json(req): Json<EditTablePartyRequest>,
 ) -> Result<Json<serde_json::Value>, DbError> {
     let secret = state.jwt_secret.clone();
+    let now_iso = state.adjusted_utc_now().to_rfc3339();
     let id_str = id.to_string();
-    let order_id = state
+    let (order_id, customer_created) = state
         .db
         .write(move |conn| {
             let session = load_auth_session(conn, &headers, &secret)?;
@@ -950,22 +965,37 @@ pub async fn edit_party(
                     "order version mismatch: expected {exp}, found {cur_version}"
                 )));
             }
+            let (resolved_customer_id, customer_created) =
+                crate::routes::customers::resolve_or_upsert_customer(
+                    conn,
+                    None,
+                    req.guest_phone.as_deref(),
+                    req.guest_name.as_deref(),
+                    None,
+                    &now_iso,
+                )?;
             conn.execute(
-                "UPDATE orders SET pax = ?2, guest_name = ?3, guest_phone = ?4, notes = ?5, version = version + 1 WHERE id = ?1",
+                "UPDATE orders SET pax = ?2, guest_name = ?3, guest_phone = ?4, customer_id = ?5, notes = ?6, version = version + 1 WHERE id = ?1",
                 rusqlite::params![
                     order_id,
                     req.pax.max(1),
                     req.guest_name.as_deref().map(str::trim).filter(|s| !s.is_empty()),
                     req.guest_phone.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                    resolved_customer_id,
                     req.notes.as_deref().map(str::trim).filter(|s| !s.is_empty()),
                 ],
             )?;
-            Ok(order_id)
+            Ok((order_id, customer_created))
         })
         .await?;
 
+    let topics: &[&str] = if customer_created {
+        &["tables", "orders", "customers"]
+    } else {
+        &["tables", "orders"]
+    };
     state.emit_topics(
-        &["tables", "orders"],
+        topics,
         "PARTY_UPDATED",
         Uuid::parse_str(&order_id).ok(),
         Some(id),

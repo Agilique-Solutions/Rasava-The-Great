@@ -15,6 +15,7 @@ import { Text } from '@astryxdesign/core/Text';
 import { TextInput } from '@astryxdesign/core/TextInput';
 import { CreditCard, Plus, Trash2 } from 'lucide-react';
 import { formatMinor } from '@/lib/permissions';
+import { findCustomerByPhone } from '@/lib/presenters';
 import type {
   CustomerDto,
   OutletSettingsDto,
@@ -204,15 +205,7 @@ export function SettlePaymentDialog({
     if (selectedCustomerId) {
       return customers.find((c) => c.id === selectedCustomerId) ?? null;
     }
-    const normPhone = guestPhone.replace(/\D+/g, '');
-    if (normPhone.length >= 7) {
-      return (
-        customers.find(
-          (c) => (c.phone_e164 ?? '').replace(/\D+/g, '').endsWith(normPhone)
-        ) ?? null
-      );
-    }
-    return null;
+    return findCustomerByPhone(customers, guestPhone);
   }, [customers, guestPhone, selectedCustomerId]);
 
   const creditValidationError = useMemo(() => {
@@ -697,7 +690,16 @@ export function SettlePaymentDialog({
                             label="Customer Phone *"
                             placeholder="+91..."
                             value={guestPhone}
-                            onChange={onChangeGuestPhone}
+                            onChange={(val) => {
+                              onChangeGuestPhone(val);
+                              const found = findCustomerByPhone(customers, val);
+                              if (found) {
+                                onSelectCustomerId?.(found.id);
+                                onChangeGuestName(found.display_name);
+                              } else if (selectedCustomerId) {
+                                onSelectCustomerId?.(null);
+                              }
+                            }}
                             isRequired
                             width="100%"
                           />

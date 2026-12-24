@@ -84,8 +84,8 @@ impl LocalDb {
         }
 
         let init_conn = Connection::open(&db_path)?;
-        init_conn.execute_batch(INIT_SQL)?;
         ensure_schema_upgrades(&init_conn)?;
+        init_conn.execute_batch(INIT_SQL)?;
         drop(init_conn);
 
         let (writer_tx, writer_rx) = std_mpsc::channel::<WriteTask>();
@@ -552,46 +552,48 @@ pub fn load_staff_with_roles(conn: &Connection) -> DbResult<Vec<StaffWithRole>> 
     Ok(rows)
 }
 
-fn table_has_column(conn: &Connection, table: &str, column: &str) -> DbResult<bool> {
+fn table_missing_column(conn: &Connection, table: &str, column: &str) -> DbResult<bool> {
     let sql = format!("PRAGMA table_info({table})");
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query([])?;
+    let mut exists = false;
     while let Some(row) = rows.next()? {
+        exists = true;
         let name: String = row.get(1)?;
         if name == column {
-            return Ok(true);
+            return Ok(false);
         }
     }
-    Ok(false)
+    Ok(exists)
 }
 
 fn ensure_schema_upgrades(conn: &Connection) -> DbResult<()> {
-    if !table_has_column(conn, "order_items", "invoiced_discount_minor")? {
+    if table_missing_column(conn, "order_items", "invoiced_discount_minor")? {
         conn.execute(
             "ALTER TABLE order_items ADD COLUMN invoiced_discount_minor INTEGER NOT NULL DEFAULT 0",
             [],
         )?;
     }
-    if !table_has_column(conn, "invoices", "split_group_id")? {
+    if table_missing_column(conn, "invoices", "split_group_id")? {
         conn.execute("ALTER TABLE invoices ADD COLUMN split_group_id TEXT", [])?;
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_invoices_split_group ON invoices(split_group_id)",
             [],
         )?;
     }
-    if !table_has_column(conn, "invoices", "bill_discount_minor")? {
+    if table_missing_column(conn, "invoices", "bill_discount_minor")? {
         conn.execute(
             "ALTER TABLE invoices ADD COLUMN bill_discount_minor INTEGER NOT NULL DEFAULT 0",
             [],
         )?;
     }
-    if !table_has_column(conn, "payments", "tendered_minor")? {
+    if table_missing_column(conn, "payments", "tendered_minor")? {
         conn.execute(
             "ALTER TABLE payments ADD COLUMN tendered_minor INTEGER NOT NULL DEFAULT 0",
             [],
         )?;
     }
-    if !table_has_column(conn, "invoice_lines", "line_kind")? {
+    if table_missing_column(conn, "invoice_lines", "line_kind")? {
         conn.execute_batch(
             "PRAGMA foreign_keys = OFF;
              BEGIN;

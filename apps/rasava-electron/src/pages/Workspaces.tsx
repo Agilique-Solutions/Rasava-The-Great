@@ -49,7 +49,11 @@ import { TablePagination } from '@/components/ui/TablePagination';
 import { WorkspaceHeader } from '@/components/ui/WorkspaceHeader';
 import { rasavaApi } from '@/lib/api';
 import { hasPermission } from '@/lib/permissions';
-import { getKotStatusDisplay, isCancelledInvoiceStatus } from '@/lib/presenters';
+import {
+  findCustomerByPhone,
+  getKotStatusDisplay,
+  isCancelledInvoiceStatus,
+} from '@/lib/presenters';
 import { formatReceiptToHtml, printHtmlOrPopup } from '@/lib/print';
 import type {
   CustomerDto,
@@ -149,7 +153,7 @@ export function TablesWorkspace({
   const { data: settleCustomers = [] } = useQuery<CustomerDto[]>({
     queryKey: ['customers', serverUrl],
     queryFn: () => rasavaApi.listCustomers(serverUrl, session.token),
-    enabled: Boolean(settleTableTarget),
+    enabled: Boolean(settleTableTarget || seatTarget || editPartyTarget),
   });
 
   useEffect(() => {
@@ -782,17 +786,26 @@ export function TablesWorkspace({
           width="100%"
         />
         <TextInput
+          label="Guest Phone"
+          placeholder="Optional"
+          value={seatGuestPhone}
+          onChange={(val) => {
+            setSeatGuestPhone(val);
+            const found = findCustomerByPhone(settleCustomers, val);
+            if (found) setSeatGuestName(found.display_name);
+          }}
+          width="100%"
+        />
+        {findCustomerByPhone(settleCustomers, seatGuestPhone) && (
+          <Text type="supporting" size="xsm" color="secondary">
+            Returning customer: {findCustomerByPhone(settleCustomers, seatGuestPhone)!.display_name}
+          </Text>
+        )}
+        <TextInput
           label="Guest Name"
           placeholder="Optional"
           value={seatGuestName}
           onChange={setSeatGuestName}
-          width="100%"
-        />
-        <TextInput
-          label="Guest Phone"
-          placeholder="Optional"
-          value={seatGuestPhone}
-          onChange={setSeatGuestPhone}
           width="100%"
         />
       </FormDialog>
@@ -814,15 +827,24 @@ export function TablesWorkspace({
           width="100%"
         />
         <TextInput
+          label="Guest Phone"
+          value={editPartyPhone}
+          onChange={(val) => {
+            setEditPartyPhone(val);
+            const found = findCustomerByPhone(settleCustomers, val);
+            if (found) setEditPartyName(found.display_name);
+          }}
+          width="100%"
+        />
+        {findCustomerByPhone(settleCustomers, editPartyPhone) && (
+          <Text type="supporting" size="xsm" color="secondary">
+            Returning customer: {findCustomerByPhone(settleCustomers, editPartyPhone)!.display_name}
+          </Text>
+        )}
+        <TextInput
           label="Guest Name"
           value={editPartyName}
           onChange={setEditPartyName}
-          width="100%"
-        />
-        <TextInput
-          label="Guest Phone"
-          value={editPartyPhone}
-          onChange={setEditPartyPhone}
           width="100%"
         />
         <TextInput

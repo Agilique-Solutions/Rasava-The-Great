@@ -21,7 +21,9 @@ import { FormDialog } from '@/components/ui/FormDialog';
 import { TablePagination } from '@/components/ui/TablePagination';
 import { WorkspaceHeader } from '@/components/ui/WorkspaceHeader';
 import { rasavaApi } from '@/lib/api';
+import { findCustomerByPhone } from '@/lib/presenters';
 import type {
+  CustomerDto,
   LoginResponse,
   ReservationDto,
   TableSummary,
@@ -79,6 +81,11 @@ export function ReservationsPage({
     queryFn: () => rasavaApi.listWaitlist(serverUrl, session.token),
   });
 
+  const { data: customers = [] } = useQuery<CustomerDto[]>({
+    queryKey: ['customers', serverUrl],
+    queryFn: () => rasavaApi.listCustomers(serverUrl, session.token),
+  });
+
   const vacantTables = useMemo(
     () => tables.filter((t) => t.status === 'VACANT' && !t.merged_into_table_id),
     [tables]
@@ -88,6 +95,7 @@ export function ReservationsPage({
     void queryClient.invalidateQueries({ queryKey: ['reservations'] });
     void queryClient.invalidateQueries({ queryKey: ['tables'] });
     void queryClient.invalidateQueries({ queryKey: ['orders'] });
+    void queryClient.invalidateQueries({ queryKey: ['customers'] });
   };
 
   const checkAvailMutation = useMutation({
@@ -534,8 +542,22 @@ export function ReservationsPage({
         isSubmitting={createResMutation.isPending}
         onSubmit={() => createResMutation.mutate()}
       >
+        <TextInput
+          label="Guest Phone"
+          value={resPhone}
+          onChange={(val) => {
+            setResPhone(val);
+            const found = findCustomerByPhone(customers, val);
+            if (found) setResName(found.display_name);
+          }}
+          width="100%"
+        />
+        {findCustomerByPhone(customers, resPhone) && (
+          <Text type="supporting" size="xsm" color="secondary">
+            Returning customer: {findCustomerByPhone(customers, resPhone)!.display_name}
+          </Text>
+        )}
         <TextInput label="Guest Name" value={resName} onChange={setResName} width="100%" />
-        <TextInput label="Guest Phone" value={resPhone} onChange={setResPhone} width="100%" />
         <NumberInput label="Party Size" value={resPax} min={1} onChange={(v) => setResPax(v ?? 2)} width="100%" />
         <TextInput label="Date & Time (YYYY-MM-DDTHH:mm)" value={resTime} onChange={setResTime} width="100%" />
         <Button
@@ -570,8 +592,22 @@ export function ReservationsPage({
         isSubmitting={createWaitMutation.isPending}
         onSubmit={() => createWaitMutation.mutate()}
       >
+        <TextInput
+          label="Phone"
+          value={waitPhone}
+          onChange={(val) => {
+            setWaitPhone(val);
+            const found = findCustomerByPhone(customers, val);
+            if (found) setWaitName(found.display_name);
+          }}
+          width="100%"
+        />
+        {findCustomerByPhone(customers, waitPhone) && (
+          <Text type="supporting" size="xsm" color="secondary">
+            Returning customer: {findCustomerByPhone(customers, waitPhone)!.display_name}
+          </Text>
+        )}
         <TextInput label="Guest Name" value={waitName} onChange={setWaitName} width="100%" />
-        <TextInput label="Phone" value={waitPhone} onChange={setWaitPhone} width="100%" />
         <NumberInput label="Party Size" value={waitPax} min={1} onChange={(v) => setWaitPax(v ?? 2)} width="100%" />
         <NumberInput label="Quoted Wait (minutes)" value={waitMin} min={1} onChange={(v) => setWaitMin(v ?? 15)} width="100%" />
       </FormDialog>

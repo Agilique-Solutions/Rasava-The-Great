@@ -48,6 +48,7 @@ import { BillBreakdownSection } from '@/components/pos/BillBreakdownSection';
 import { DietaryIcon } from '@/components/ui/DietaryIcon';
 import { formatMinor } from '@/lib/permissions';
 import {
+  findCustomerByPhone,
   getChannelLabel,
   isCancelledInvoiceStatus,
   isVoidKotStatus,
@@ -226,13 +227,12 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
   const [compPin, setCompPin] = useState('');
 
   useEffect(() => {
-    if (!orderDetail?.customer_id) {
-      setMatchedCustomer(null);
-      return;
+    if (orderDetail?.customer_id) {
+      setMatchedCustomer(customers.find((c) => c.id === orderDetail.customer_id) ?? null);
+    } else {
+      setMatchedCustomer(findCustomerByPhone(customers, guestPhone));
     }
-    const found = customers.find((c) => c.id === orderDetail.customer_id) ?? null;
-    setMatchedCustomer(found);
-  }, [customers, orderDetail?.customer_id]);
+  }, [customers, orderDetail?.id, orderDetail?.customer_id]);
   const [editingNoteLineKey, setEditingNoteLineKey] = useState<string | null>(null);
   const [itemNoteDraft, setItemNoteDraft] = useState('');
   const [collapsedSections, setCollapsedSections] = useState<Set<string>>(() => new Set());
@@ -724,11 +724,36 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
                       label="Phone Number"
                       placeholder="+91 98..."
                       value={guestPhone}
-                      onChange={onChangeGuestPhone}
+                      onChange={(val) => {
+                        onChangeGuestPhone(val);
+                        const found = findCustomerByPhone(customers, val);
+                        if (found) {
+                          setMatchedCustomer(found);
+                          onSelectCustomer?.(found);
+                          onChangeGuestName(found.display_name);
+                          if (
+                            requiresAddress &&
+                            !deliveryAddress.trim() &&
+                            found.addresses.length > 0
+                          ) {
+                            const defAddr =
+                              found.addresses.find((a) => a.is_default) ?? found.addresses[0];
+                            if (defAddr) onChangeDeliveryAddress(defAddr.address_line);
+                          }
+                        } else if (matchedCustomer) {
+                          setMatchedCustomer(null);
+                          onSelectCustomer?.(null);
+                        }
+                      }}
                       isRequired={requiresPhone}
                       size="sm"
                       width="100%"
                     />
+                    {matchedCustomer && (
+                      <Text type="supporting" size="xsm" color="secondary">
+                        Returning customer: {matchedCustomer.display_name}
+                      </Text>
+                    )}
                     <TextInput
                       label="Guest Name"
                       placeholder="Guest Name"

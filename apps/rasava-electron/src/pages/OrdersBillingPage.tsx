@@ -55,6 +55,7 @@ import { WorkspaceHeader } from '@/components/ui/WorkspaceHeader';
 import { rasavaApi } from '@/lib/api';
 import { formatMinor, hasPermission } from '@/lib/permissions';
 import {
+  findCustomerByPhone,
   getChannelLabel,
   getOrderStatusDisplay,
   getPaymentStatusDisplay,
@@ -132,6 +133,7 @@ export function OrdersBillingPage({
   const [guestPhoneEdit, setGuestPhoneEdit] = useState('');
   const [guestAddrEdit, setGuestAddrEdit] = useState('');
   const [guestNotesEdit, setGuestNotesEdit] = useState('');
+  const [guestCustomerIdEdit, setGuestCustomerIdEdit] = useState<string | null>(null);
 
   const [compTarget, setCompTarget] = useState<OrderItemView | null>(null);
   const [compReason, setCompReason] = useState('');
@@ -406,7 +408,7 @@ export function OrdersBillingPage({
         guest_name: guestNameEdit.trim() || null,
         guest_phone: guestPhoneEdit.trim() || null,
         delivery_address: guestAddrEdit.trim() || null,
-        customer_id: detail!.customer_id,
+        customer_id: guestCustomerIdEdit,
         notes: guestNotesEdit.trim() || null,
         expected_version: detail!.version,
       }),
@@ -942,6 +944,7 @@ export function OrdersBillingPage({
                         setGuestPhoneEdit(detail.guest_phone ?? '');
                         setGuestAddrEdit(detail.delivery_address ?? '');
                         setGuestNotesEdit(detail.notes ?? '');
+                        setGuestCustomerIdEdit(detail.customer_id ?? null);
                         setIsGuestEditOpen(true);
                       }}
                     />
@@ -1408,8 +1411,32 @@ export function OrdersBillingPage({
         isSubmitting={updateGuestMutation.isPending}
         onSubmit={() => updateGuestMutation.mutate()}
       >
+        <TextInput
+          label="Guest Phone"
+          value={guestPhoneEdit}
+          onChange={(val) => {
+            setGuestPhoneEdit(val);
+            const found = findCustomerByPhone(customers, val);
+            if (found) {
+              setGuestCustomerIdEdit(found.id);
+              setGuestNameEdit(found.display_name);
+              if (!guestAddrEdit.trim() && found.addresses.length > 0) {
+                const defAddr =
+                  found.addresses.find((a) => a.is_default) ?? found.addresses[0];
+                if (defAddr) setGuestAddrEdit(defAddr.address_line);
+              }
+            } else if (guestCustomerIdEdit) {
+              setGuestCustomerIdEdit(null);
+            }
+          }}
+          width="100%"
+        />
+        {findCustomerByPhone(customers, guestPhoneEdit) && (
+          <Text type="supporting" size="xsm" color="secondary">
+            Returning customer: {findCustomerByPhone(customers, guestPhoneEdit)!.display_name}
+          </Text>
+        )}
         <TextInput label="Guest Name" value={guestNameEdit} onChange={setGuestNameEdit} width="100%" />
-        <TextInput label="Guest Phone" value={guestPhoneEdit} onChange={setGuestPhoneEdit} width="100%" />
         <TextInput
           label="Delivery Address"
           value={guestAddrEdit}

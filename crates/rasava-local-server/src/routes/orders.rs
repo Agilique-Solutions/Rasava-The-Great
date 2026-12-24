@@ -811,7 +811,7 @@ pub async fn create_order(
     let utc_now = state.adjusted_utc_now();
     let now_iso = utc_now.to_rfc3339();
 
-    let (response_val, cached, order_id_opt, table_uuid, order_number) = state
+    let (response_val, cached, order_id_opt, table_uuid, order_number, customer_created) = state
         .db
         .write(move |conn| {
             let session = load_auth_session(conn, &headers, &secret)?;
@@ -820,7 +820,7 @@ pub async fn create_order(
                 lookup_idempotency(conn, "create_order", idem_key.as_deref())?
             {
                 let v: serde_json::Value = serde_json::from_str(&cached_json)?;
-                return Ok((v, true, None, None, String::new()));
+                return Ok((v, true, None, None, String::new(), false));
             }
 
             let outlet = load_outlet_settings(conn)?;
@@ -908,6 +908,16 @@ pub async fn create_order(
                 None
             };
 
+            let (resolved_customer_id, customer_created) =
+                crate::routes::customers::resolve_or_upsert_customer(
+                    &tx,
+                    req.customer_id,
+                    req.guest_phone.as_deref(),
+                    req.guest_name.as_deref(),
+                    req.delivery_address.as_deref(),
+                    &now_iso,
+                )?;
+
             tx.execute(
                 "INSERT INTO orders (
                     id, business_date, table_id, customer_id, channel, created_via, order_number, pax,
@@ -918,7 +928,7 @@ pub async fn create_order(
                     order_id.to_string(),
                     bdate,
                     req.table_id.map(|t| t.to_string()),
-                    req.customer_id.map(|c| c.to_string()),
+                    resolved_customer_id,
                     ch_upper,
                     req.created_via,
                     order_number,
@@ -947,13 +957,25 @@ pub async fn create_order(
                 &now_iso,
             )?;
             tx.commit()?;
-            Ok((resp, false, Some(order_id), req.table_id, order_number))
+            Ok((
+                resp,
+                false,
+                Some(order_id),
+                req.table_id,
+                order_number,
+                customer_created,
+            ))
         })
         .await?;
 
     if !cached {
+        let topics: &[&str] = if customer_created {
+            &["tables", "orders", "customers"]
+        } else {
+            &["tables", "orders"]
+        };
         state.emit_topics(
-            &["tables", "orders"],
+            topics,
             "ORDER_CREATED",
             order_id_opt,
             table_uuid,
@@ -5042,13 +5064,23 @@ pub async fn update_order_guest(
     Json(req): Json<UpdateOrderGuestRequest>,
 ) -> Result<Json<serde_json::Value>, DbError> {
     let secret = state.jwt_secret.clone();
+    let now_iso = state.adjusted_utc_now().to_rfc3339();
     let oid = order_id.to_string();
-    state
+    let customer_created = state
         .db
         .write(move |conn| {
             let session = load_auth_session(conn, &headers, &secret)?;
             session.require(Permission::PosOrder)?;
             check_order_version(conn, &oid, req.expected_version)?;
+            let (resolved_customer_id, customer_created) =
+                crate::routes::customers::resolve_or_upsert_customer(
+                    conn,
+                    req.customer_id,
+                    req.guest_phone.as_deref(),
+                    req.guest_name.as_deref(),
+                    req.delivery_address.as_deref(),
+                    &now_iso,
+                )?;
             conn.execute(
                 "UPDATE orders
                  SET pax = COALESCE(?2, pax),
@@ -5065,15 +5097,20 @@ pub async fn update_order_guest(
                     req.guest_name.as_deref().map(str::trim).filter(|s| !s.is_empty()),
                     req.guest_phone.as_deref().map(str::trim).filter(|s| !s.is_empty()),
                     req.delivery_address.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-                    req.customer_id.map(|c| c.to_string()),
+                    resolved_customer_id,
                     req.notes.as_deref().map(str::trim).filter(|s| !s.is_empty()),
                 ],
             )?;
-            Ok(())
+            Ok(customer_created)
         })
         .await?;
+    let topics: &[&str] = if customer_created {
+        &["orders", "tables", "customers"]
+    } else {
+        &["orders", "tables"]
+    };
     state.emit_topics(
-        &["orders", "tables"],
+        topics,
         "ORDER_GUEST_UPDATED",
         Some(order_id),
         None,

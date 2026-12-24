@@ -133,6 +133,30 @@ export function isCancelledInvoiceStatus(status?: string | null): boolean {
   return s === 'CANCELLED' || s === 'VOIDED';
 }
 
+export function findCustomerByPhone<T extends { phone_e164?: string | null }>(
+  customers: T[],
+  rawPhone: string
+): T | null {
+  const trimmed = rawPhone.trim();
+  if (!trimmed) return null;
+  const digits = trimmed.replace(/\D+/g, '');
+  if (digits.length < 7) return null;
+  return (
+    customers.find((c) => {
+      const stored = (c.phone_e164 ?? '').trim();
+      if (!stored) return false;
+      if (stored === trimmed) return true;
+      const storedDigits = stored.replace(/\D+/g, '');
+      if (storedDigits === digits) return true;
+      return (
+        digits.length >= 10 &&
+        storedDigits.length >= 10 &&
+        storedDigits.slice(-10) === digits.slice(-10)
+      );
+    }) ?? null
+  );
+}
+
 export function getKotStatusDisplay(status: string): {
   label: string;
   variant: BadgeStatusVariant;

@@ -8,10 +8,84 @@ use rasava_core::dto::{
 use rasava_core::new_uuid_v7;
 use rasava_core::permissions::Permission;
 use rusqlite::{Connection, OptionalExtension};
+use uuid::Uuid;
 
 use crate::auth::load_auth_session;
 use crate::db::DbError;
 use crate::routes::{queue_outbox, AppState};
+
+fn phone_digits(raw: &str) -> String {
+    raw.chars().filter(|c| c.is_ascii_digit()).collect()
+}
+
+fn phones_match(a: &str, b: &str) -> bool {
+    let da = phone_digits(a);
+    let db = phone_digits(b);
+    if da.len() < 7 || db.len() < 7 {
+        return false;
+    }
+    if da == db {
+        return true;
+    }
+    da.len() >= 10 && db.len() >= 10 && da[da.len() - 10..] == db[db.len() - 10..]
+}
+
+/// Resolves an existing customer by explicit ID or normalized phone, or inserts a new
+/// customer record when a valid phone (>= 7 digits) and non-empty name are provided.
+/// Returns `(customer_id, created)`.
+pub fn resolve_or_upsert_customer(
+    conn: &Connection,
+    explicit_id: Option<Uuid>,
+    guest_phone: Option<&str>,
+    guest_name: Option<&str>,
+    delivery_address: Option<&str>,
+    now_iso: &str,
+) -> Result<(Option<String>, bool), DbError> {
+    if let Some(uid) = explicit_id {
+        return Ok((Some(uid.to_string()), false));
+    }
+    let Some(phone) = guest_phone.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok((None, false));
+    };
+    if phone_digits(phone).len() < 7 {
+        return Ok((None, false));
+    }
+
+    // ponytail: scans non-null phones; add normalized phone column + index past ~10k customers
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, phone_e164 FROM customers WHERE phone_e164 IS NOT NULL",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let cid: String = row.get(0)?;
+            let existing_phone: String = row.get(1)?;
+            if existing_phone.trim() == phone || phones_match(&existing_phone, phone) {
+                return Ok((Some(cid), false));
+            }
+        }
+    }
+
+    let Some(name) = guest_name.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok((None, false));
+    };
+    let new_id = new_uuid_v7().to_string();
+    conn.execute(
+        "INSERT INTO customers (id, phone_e164, display_name, credit_limit_minor, credit_balance_minor, is_credit_allowed, is_blocked, updated_at)
+         VALUES (?1, ?2, ?3, 0, 0, 1, 0, ?4)",
+        rusqlite::params![new_id, phone, name, now_iso],
+    )?;
+    if let Some(addr) = delivery_address.map(str::trim).filter(|s| !s.is_empty()) {
+        conn.execute(
+            "INSERT INTO customer_addresses (id, customer_id, label, address_line, is_default, updated_at)
+             VALUES (?1, ?2, 'Default', ?3, 1, ?4)",
+            rusqlite::params![new_uuid_v7().to_string(), new_id, addr, now_iso],
+        )?;
+    }
+    let out = load_customer_by_id(conn, &new_id)?;
+    queue_outbox(conn, "CUSTOMER_UPSERT", serde_json::to_value(&out)?, now_iso)?;
+    Ok((Some(new_id), true))
+}
 
 fn load_customer_addresses(
     conn: &Connection,
@@ -444,4 +518,65 @@ pub async fn settle_credit(
         .await?;
     state.emit_topics(&["customers"], "CREDIT_SETTLED", None, None, serde_json::json!({}));
     Ok(Json(customer))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_conn() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!("../../migrations/001_init.sql"))
+            .unwrap();
+        conn
+    }
+
+    #[test]
+    fn resolve_or_upsert_matches_phone_and_creates_once() {
+        let conn = test_conn();
+        let now = "2026-12-24T12:00:00Z";
+
+        // Too-short phone or missing name creates nothing
+        assert_eq!(
+            resolve_or_upsert_customer(&conn, None, Some("12345"), Some("Short"), None, now)
+                .unwrap(),
+            (None, false)
+        );
+        assert_eq!(
+            resolve_or_upsert_customer(&conn, None, Some("9876543210"), Some("  "), None, now)
+                .unwrap(),
+            (None, false)
+        );
+
+        // New valid phone + name creates customer + default address
+        let (cid, created) = resolve_or_upsert_customer(
+            &conn,
+            None,
+            Some("+91 98765 43210"),
+            Some("Asha Rao"),
+            Some("12 MG Road"),
+            now,
+        )
+        .unwrap();
+        assert!(created);
+        let cid = cid.unwrap();
+
+        // Returning customer entered with bare 10 digits resolves to same ID without overwriting name
+        let (cid2, created2) = resolve_or_upsert_customer(
+            &conn,
+            None,
+            Some("9876543210"),
+            Some("Asha"),
+            None,
+            now,
+        )
+        .unwrap();
+        assert!(!created2);
+        assert_eq!(cid2.as_deref(), Some(cid.as_str()));
+
+        let loaded = load_customer_by_id(&conn, &cid).unwrap();
+        assert_eq!(loaded.display_name, "Asha Rao");
+        assert_eq!(loaded.addresses.len(), 1);
+        assert_eq!(loaded.addresses[0].address_line, "12 MG Road");
+    }
 }

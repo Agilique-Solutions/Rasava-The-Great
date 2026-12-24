@@ -141,7 +141,7 @@ pub async fn create_reservation(
     }
     let secret = state.jwt_secret.clone();
     let now = state.adjusted_utc_now().to_rfc3339();
-    let dto = state
+    let (dto, customer_created) = state
         .db
         .write(move |conn| {
             let session = load_auth_session(conn, &headers, &secret)?;
@@ -181,6 +181,14 @@ pub async fn create_reservation(
                     now
                 ],
             )?;
+            let (_, customer_created) = crate::routes::customers::resolve_or_upsert_customer(
+                conn,
+                None,
+                Some(req.guest_phone.trim()),
+                Some(req.guest_name.trim()),
+                None,
+                &now,
+            )?;
             let table_code: Option<String> = match &table_id_str {
                 Some(tid) => conn
                     .query_row(
@@ -191,22 +199,30 @@ pub async fn create_reservation(
                     .ok(),
                 None => None,
             };
-            Ok(ReservationDto {
-                id,
-                guest_name: req.guest_name.trim().to_string(),
-                guest_phone: req.guest_phone.trim().to_string(),
-                party_size: req.party_size.max(1),
-                reserved_for: req.reserved_for,
-                grace_extended_min: 0,
-                table_id: table_id_str,
-                table_code,
-                status: "CONFIRMED".into(),
-                notes: req.notes,
-                created_at: now,
-            })
+            Ok((
+                ReservationDto {
+                    id,
+                    guest_name: req.guest_name.trim().to_string(),
+                    guest_phone: req.guest_phone.trim().to_string(),
+                    party_size: req.party_size.max(1),
+                    reserved_for: req.reserved_for,
+                    grace_extended_min: 0,
+                    table_id: table_id_str,
+                    table_code,
+                    status: "CONFIRMED".into(),
+                    notes: req.notes,
+                    created_at: now,
+                },
+                customer_created,
+            ))
         })
         .await?;
-    state.emit_topics(&["reservations"], "RESERVATION_CREATED", None, None, serde_json::json!({}));
+    let topics: &[&str] = if customer_created {
+        &["reservations", "customers"]
+    } else {
+        &["reservations"]
+    };
+    state.emit_topics(topics, "RESERVATION_CREATED", None, None, serde_json::json!({}));
     Ok(Json(dto))
 }
 
@@ -261,12 +277,13 @@ pub async fn update_reservation_status(
             let target_table_id = req.table_id.map(|t| t.to_string()).or(existing_table_id);
 
             let mut seated_order_id: Option<String> = None;
+            let mut customer_created = false;
             if status_upper == "SEATED" {
                 session.require(Permission::PosOrder)?;
                 let tid = target_table_id.clone().ok_or_else(|| {
                     DbError::BadRequest("table_id is required when seating a reservation".into())
                 })?;
-                let (oid, _) = seat_table_order_tx(
+                let (oid, _, created) = seat_table_order_tx(
                     &tx,
                     &outlet,
                     &session.staff,
@@ -281,6 +298,7 @@ pub async fn update_reservation_status(
                     &now_iso,
                 )?;
                 seated_order_id = Some(oid);
+                customer_created = created;
             }
 
             if let Some(extra_grace) = req.extend_grace_min {
@@ -295,11 +313,20 @@ pub async fn update_reservation_status(
                 rusqlite::params![id, status_upper, target_table_id, now_iso],
             )?;
             tx.commit()?;
-            Ok(serde_json::json!({ "status": status_upper, "order_id": seated_order_id }))
+            Ok((
+                serde_json::json!({ "status": status_upper, "order_id": seated_order_id }),
+                customer_created,
+            ))
         })
         .await?;
+    let (result, customer_created) = result;
+    let topics: &[&str] = if customer_created {
+        &["reservations", "tables", "orders", "customers"]
+    } else {
+        &["reservations", "tables", "orders"]
+    };
     state.emit_topics(
-        &["reservations", "tables", "orders"],
+        topics,
         "RESERVATION_UPDATED",
         None,
         None,
@@ -354,7 +381,7 @@ pub async fn create_waitlist(
     }
     let secret = state.jwt_secret.clone();
     let now = state.adjusted_utc_now().to_rfc3339();
-    let dto = state
+    let (dto, customer_created) = state
         .db
         .write(move |conn| {
             let session = load_auth_session(conn, &headers, &secret)?;
@@ -373,19 +400,35 @@ pub async fn create_waitlist(
                     now
                 ],
             )?;
-            Ok(WaitlistEntryDto {
-                id,
-                guest_name: req.guest_name.trim().to_string(),
-                guest_phone: req.guest_phone.trim().to_string(),
-                party_size: req.party_size.max(1),
-                quoted_wait_min: req.quoted_wait_min.max(0),
-                status: "WAITING".into(),
-                notes: req.notes,
-                created_at: now,
-            })
+            let (_, customer_created) = crate::routes::customers::resolve_or_upsert_customer(
+                conn,
+                None,
+                Some(req.guest_phone.trim()),
+                Some(req.guest_name.trim()),
+                None,
+                &now,
+            )?;
+            Ok((
+                WaitlistEntryDto {
+                    id,
+                    guest_name: req.guest_name.trim().to_string(),
+                    guest_phone: req.guest_phone.trim().to_string(),
+                    party_size: req.party_size.max(1),
+                    quoted_wait_min: req.quoted_wait_min.max(0),
+                    status: "WAITING".into(),
+                    notes: req.notes,
+                    created_at: now,
+                },
+                customer_created,
+            ))
         })
         .await?;
-    state.emit_topics(&["reservations"], "WAITLIST_CREATED", None, None, serde_json::json!({}));
+    let topics: &[&str] = if customer_created {
+        &["reservations", "customers"]
+    } else {
+        &["reservations"]
+    };
+    state.emit_topics(topics, "WAITLIST_CREATED", None, None, serde_json::json!({}));
     Ok(Json(dto))
 }
 
@@ -399,7 +442,7 @@ pub async fn seat_waitlist(
     let utc_now = state.adjusted_utc_now();
     let now_iso = utc_now.to_rfc3339();
     let tid = req.table_id.to_string();
-    let order_id = state
+    let (order_id, customer_created) = state
         .db
         .write(move |conn| {
             let session = load_auth_session(conn, &headers, &secret)?;
@@ -428,7 +471,7 @@ pub async fn seat_waitlist(
                 )));
             }
 
-            let (order_id, _) = seat_table_order_tx(
+            let (order_id, _, customer_created) = seat_table_order_tx(
                 &tx,
                 &outlet,
                 &session.staff,
@@ -447,11 +490,16 @@ pub async fn seat_waitlist(
                 rusqlite::params![id, now_iso],
             )?;
             tx.commit()?;
-            Ok(order_id)
+            Ok((order_id, customer_created))
         })
         .await?;
+    let topics: &[&str] = if customer_created {
+        &["reservations", "tables", "orders", "customers"]
+    } else {
+        &["reservations", "tables", "orders"]
+    };
     state.emit_topics(
-        &["reservations", "tables", "orders"],
+        topics,
         "WAITLIST_SEATED",
         Uuid::parse_str(&order_id).ok(),
         Some(req.table_id),
