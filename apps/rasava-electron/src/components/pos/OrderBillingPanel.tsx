@@ -34,6 +34,7 @@ import {
   Printer,
   Receipt,
   RotateCcw,
+  Scissors,
   StickyNote,
   UserPlus,
   X,
@@ -53,6 +54,7 @@ import type {
   MenuItemDto,
   OrderChannelDto,
   OrderDetailView,
+  OrderInvoiceSummary,
   OrderItemView,
   OutletSettingsDto,
   TableSummary,
@@ -108,6 +110,8 @@ export interface OrderBillingPanelProps {
   isSettling: boolean;
   onGenerateBill?: () => void;
   isGeneratingBill?: boolean;
+  onOpenSplitDialog?: () => void;
+  onSettleInvoice?: (invoice: OrderInvoiceSummary) => void;
   onPrintBill?: () => void;
   hasPrintableInvoice?: boolean;
   onPrintInvoice?: (invoiceId: string) => void;
@@ -167,6 +171,8 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
   isSettling,
   onGenerateBill,
   isGeneratingBill = false,
+  onOpenSplitDialog,
+  onSettleInvoice,
   onPrintBill,
   hasPrintableInvoice = false,
   onPrintInvoice,
@@ -368,6 +374,10 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
     [orderDetail?.invoices]
   );
   const hasUnbilledContent = firedSubtotalMinor > 0 || stagedLines.length > 0;
+  const showBillsSection =
+    activeInvoices.length > 1 ||
+    activeInvoices.some((inv) => Boolean(inv.split_label)) ||
+    (activeInvoices.length === 1 && (hasUnbilledContent || activeInvoices[0]!.paid_minor > 0));
   const isBusy =
     isFiringKot ||
     isGeneratingBill ||
@@ -984,11 +994,11 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
                 );
               })}
 
-              {activeInvoices.length > 0 && (
+              {showBillsSection && (
                 <VStack gap={0} width="100%">
                   {renderSectionHeader(
                     'bills',
-                    `GENERATED BILLS (${activeInvoices.length})`,
+                    `SPLIT / ACTIVE BILLS (${activeInvoices.length})`,
                     kotGroups.length > 0 || stagedLines.length > 0
                   )}
                   {!collapsedSections.has('bills') && (
@@ -1033,6 +1043,15 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
                             }
                             endContent={
                               <HStack gap={1} vAlign="center">
+                                {!isPaid && onSettleInvoice && (
+                                  <Button
+                                    label="Pay"
+                                    variant="secondary"
+                                    size="sm"
+                                    isDisabled={isBusy}
+                                    onClick={() => onSettleInvoice(inv)}
+                                  />
+                                )}
                                 {onPrintInvoice && (
                                   <IconButton
                                     icon={<Icon icon={Printer} size="xsm" />}
@@ -1135,6 +1154,16 @@ export const OrderBillingPanel = memo(function OrderBillingPanel({
                         isLoading={isGeneratingBill}
                         isDisabled={!hasAnyItems || !hasUnbilledContent || isBilledLocked || isBusy}
                         onClick={onGenerateBill}
+                      />
+                    )}
+                    {onOpenSplitDialog && (
+                      <IconButton
+                        icon={<Icon icon={Scissors} size="sm" />}
+                        label="Split Bill"
+                        variant="secondary"
+                        size="md"
+                        isDisabled={!hasAnyItems || !hasUnbilledContent || isBilledLocked || isBusy}
+                        onClick={onOpenSplitDialog}
                       />
                     )}
                     {onPrintBill && hasPrintableInvoice && (

@@ -3851,6 +3851,236 @@ pub async fn settle_order(
     Ok(Json(resp))
 }
 
+pub(crate) fn cancel_invoice_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    outlet: &OutletSettingsDto,
+    inv_str: &str,
+    expected_order_version: Option<i64>,
+    now_iso: &str,
+) -> Result<(String, Vec<String>, i64), DbError> {
+    let (order_id, doc_type, status, split_group_id, inv_number): (
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+    ) = tx
+        .query_row(
+            "SELECT order_id, doc_type, status, split_group_id, invoice_number
+             FROM invoices WHERE id = ?1",
+            rusqlite::params![inv_str],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .map_err(|_| DbError::NotFound("invoice not found".into()))?;
+    check_order_version(tx, &order_id, expected_order_version)?;
+
+    if doc_type == "CREDIT_NOTE" {
+        return Err(DbError::BadRequest(
+            "cannot cancel a credit note".into(),
+        ));
+    }
+    if status == "CANCELLED" {
+        return Err(DbError::BadRequest("invoice is already cancelled".into()));
+    }
+
+    let target_invoices: Vec<(String, String, i64, i64, i64, i64, String)> =
+        if let Some(ref gid) = split_group_id {
+            let mut stmt = tx.prepare(
+                "SELECT i.id, i.status, i.bill_discount_minor, i.refunded_minor, i.total_minor,
+                        COALESCE((SELECT SUM(p.amount_minor) FROM payments p WHERE p.invoice_id = i.id AND p.payment_kind = 'PAYMENT' AND p.status = 'CAPTURED'), 0),
+                        i.invoice_number
+                 FROM invoices i WHERE i.split_group_id = ?1 AND i.status != 'CANCELLED'",
+            )?;
+            stmt
+                .query_map(rusqlite::params![gid], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            let paid_m: i64 = tx.query_row(
+                "SELECT COALESCE(SUM(amount_minor), 0) FROM payments WHERE invoice_id = ?1 AND payment_kind = 'PAYMENT' AND status = 'CAPTURED'",
+                rusqlite::params![inv_str],
+                |r| r.get(0),
+            )?;
+            let (bd, rf, tot): (i64, i64, i64) = tx.query_row(
+                "SELECT bill_discount_minor, refunded_minor, total_minor FROM invoices WHERE id = ?1",
+                rusqlite::params![inv_str],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            vec![(inv_str.to_string(), status, bd, rf, tot, paid_m, inv_number)]
+        };
+
+    for (_, st, _, rf, _, paid_m, no) in &target_invoices {
+        if *paid_m > 0 || *rf > 0 || st != "ISSUED" {
+            return Err(DbError::BadRequest(format!(
+                "invoice {no} has payments or is {st}; issue a refund or credit note instead"
+            )));
+        }
+    }
+
+    let mut item_restore: BTreeMap<String, i64> = BTreeMap::new();
+    let mut charge_restore: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+    let mut total_disc_restore = 0_i64;
+    let mut total_amt_cancelled = 0_i64;
+    let mut cancelled_ids = Vec::with_capacity(target_invoices.len());
+
+    for (cid, _, bd, _, tot, _, _) in &target_invoices {
+        total_disc_restore += *bd;
+        total_amt_cancelled += *tot;
+        let mut l_stmt = tx.prepare(
+            "SELECT line_kind, order_item_id, charge_id, qty_thousandths, taxable_minor, tax_total_minor, line_total_minor
+             FROM invoice_lines WHERE invoice_id = ?1",
+        )?;
+        let lines = l_stmt
+            .query_map(rusqlite::params![cid], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(l_stmt);
+
+        for (kind, oi_id, ch_id, qty_th, taxable, tax_tot, line_tot) in lines {
+            if kind == "ITEM"
+                && let Some(item_id) = oi_id
+            {
+                *item_restore.entry(item_id).or_insert(0) += qty_th;
+            } else if kind == "CHARGE"
+                && let Some(charge_id) = ch_id
+            {
+                let ch_net =
+                    if outlet.tax_pricing_mode == rasava_core::tax::TaxPricingMode::Inclusive {
+                        line_tot
+                    } else {
+                        taxable
+                    };
+                let e = charge_restore.entry(charge_id).or_insert((0, 0));
+                e.0 += ch_net;
+                e.1 += tax_tot;
+            }
+        }
+
+        tx.execute(
+            "UPDATE invoices SET status = 'CANCELLED' WHERE id = ?1",
+            rusqlite::params![cid],
+        )?;
+        cancelled_ids.push(cid.clone());
+    }
+
+    for (oi_id, qty_dec) in item_restore {
+        let (cur_invoiced_th, cur_invoiced_disc): (i64, i64) = tx
+            .query_row(
+                "SELECT invoiced_qty_th, invoiced_discount_minor FROM order_items WHERE id = ?1",
+                rusqlite::params![oi_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or((0, 0));
+        let next_th = (cur_invoiced_th - qty_dec).max(0);
+        let next_disc = if next_th == 0 {
+            0
+        } else if cur_invoiced_th > 0 {
+            ((i128::from(cur_invoiced_disc) * i128::from(next_th))
+                / i128::from(cur_invoiced_th)) as i64
+        } else {
+            0
+        };
+        tx.execute(
+            "UPDATE order_items SET invoiced_qty_th = ?2, invoiced_discount_minor = ?3 WHERE id = ?1",
+            rusqlite::params![oi_id, next_th, next_disc],
+        )?;
+    }
+
+    if !charge_restore.is_empty() {
+        let charges_json: String = tx.query_row(
+            "SELECT applied_charges_json FROM orders WHERE id = ?1",
+            rusqlite::params![order_id],
+            |r| r.get(0),
+        )?;
+        let mut charges: Vec<AppliedChargeView> =
+            serde_json::from_str(&charges_json).unwrap_or_default();
+        for ch in &mut charges {
+            if let Some((amt_d, tax_d)) = charge_restore.get(&ch.charge_id) {
+                ch.invoiced_amount_minor = (ch.invoiced_amount_minor - *amt_d).max(0);
+                ch.invoiced_tax_minor = (ch.invoiced_tax_minor - *tax_d).max(0);
+            }
+        }
+        tx.execute(
+            "UPDATE orders SET applied_charges_json = ?2 WHERE id = ?1",
+            rusqlite::params![order_id, serde_json::to_string(&charges)?],
+        )?;
+    }
+
+    tx.execute(
+        "UPDATE orders
+         SET status = 'OPEN',
+             closed_at = NULL,
+             discount_invoiced_minor = MAX(0, discount_invoiced_minor - ?2),
+             version = version + 1
+         WHERE id = ?1 AND status != 'CANCELLED'",
+        rusqlite::params![order_id, total_disc_restore],
+    )?;
+
+    if let Some(tid) = tx
+        .query_row(
+            "SELECT table_id FROM orders WHERE id = ?1",
+            rusqlite::params![order_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+    {
+        refresh_table_status_tx(tx, &tid, now_iso)?;
+    }
+
+    Ok((order_id, cancelled_ids, total_amt_cancelled))
+}
+
+/// Petpooja-style clean reopen consolidation: any unsplit (`split_group_id IS NULL`),
+/// completely unpaid (`paid_minor == 0 && refunded_minor == 0`) pre-settlement invoice
+/// on the order is superseded cleanly when reopening so re-billing generates ONE unified bill.
+/// Paid, partially-paid, and explicit split invoices remain untouched.
+pub(crate) fn supersede_unsplit_unpaid_invoices_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    outlet: &OutletSettingsDto,
+    order_id: &str,
+    now_iso: &str,
+) -> Result<Vec<String>, DbError> {
+    let unpaid_unsplit_ids: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT i.id
+             FROM invoices i
+             WHERE i.order_id = ?1
+               AND i.doc_type != 'CREDIT_NOTE'
+               AND i.status = 'ISSUED'
+               AND i.split_group_id IS NULL
+               AND i.refunded_minor = 0
+               AND COALESCE((SELECT SUM(p.amount_minor) FROM payments p WHERE p.invoice_id = i.id AND p.payment_kind = 'PAYMENT' AND p.status = 'CAPTURED'), 0) = 0",
+        )?;
+        stmt.query_map(rusqlite::params![order_id], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let mut cancelled = Vec::new();
+    for inv_id in unpaid_unsplit_ids {
+        let (_, ids, _) = cancel_invoice_in_tx(tx, outlet, &inv_id, None, now_iso)?;
+        cancelled.extend(ids);
+    }
+    Ok(cancelled)
+}
+
 pub async fn cancel_invoice(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3885,194 +4115,13 @@ pub async fn cancel_invoice(
             let bdate = compute_business_date(&outlet, utc_now);
             let tx = conn.transaction()?;
 
-            let (order_id, doc_type, status, split_group_id, inv_number): (
-                String,
-                String,
-                String,
-                Option<String>,
-                String,
-            ) = tx
-                .query_row(
-                    "SELECT order_id, doc_type, status, split_group_id, invoice_number
-                     FROM invoices WHERE id = ?1",
-                    rusqlite::params![inv_str],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-                )
-                .map_err(|_| DbError::NotFound("invoice not found".into()))?;
-            check_order_version(&tx, &order_id, req.expected_order_version)?;
-
-            if doc_type == "CREDIT_NOTE" {
-                return Err(DbError::BadRequest(
-                    "cannot cancel a credit note".into(),
-                ));
-            }
-            if status == "CANCELLED" {
-                return Err(DbError::BadRequest("invoice is already cancelled".into()));
-            }
-
-            let target_invoices: Vec<(String, String, i64, i64, i64, i64, String)> =
-                if let Some(ref gid) = split_group_id {
-                    let mut stmt = tx.prepare(
-                        "SELECT i.id, i.status, i.bill_discount_minor, i.refunded_minor, i.total_minor,
-                                COALESCE((SELECT SUM(p.amount_minor) FROM payments p WHERE p.invoice_id = i.id AND p.payment_kind = 'PAYMENT' AND p.status = 'CAPTURED'), 0),
-                                i.invoice_number
-                         FROM invoices i WHERE i.split_group_id = ?1 AND i.status != 'CANCELLED'",
-                    )?;
-                    stmt
-                        .query_map(rusqlite::params![gid], |r| {
-                            Ok((
-                                r.get(0)?,
-                                r.get(1)?,
-                                r.get(2)?,
-                                r.get(3)?,
-                                r.get(4)?,
-                                r.get(5)?,
-                                r.get(6)?,
-                            ))
-                        })?
-                        .collect::<Result<Vec<_>, _>>()?
-                } else {
-                    let paid_m: i64 = tx.query_row(
-                        "SELECT COALESCE(SUM(amount_minor), 0) FROM payments WHERE invoice_id = ?1 AND payment_kind = 'PAYMENT' AND status = 'CAPTURED'",
-                        rusqlite::params![inv_str],
-                        |r| r.get(0),
-                    )?;
-                    let (bd, rf, tot): (i64, i64, i64) = tx.query_row(
-                        "SELECT bill_discount_minor, refunded_minor, total_minor FROM invoices WHERE id = ?1",
-                        rusqlite::params![inv_str],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                    )?;
-                    vec![(inv_str.clone(), status, bd, rf, tot, paid_m, inv_number)]
-                };
-
-            for (_, st, _, rf, _, paid_m, no) in &target_invoices {
-                if *paid_m > 0 || *rf > 0 || st != "ISSUED" {
-                    return Err(DbError::BadRequest(format!(
-                        "invoice {no} has payments or is {st}; issue a refund or credit note instead"
-                    )));
-                }
-            }
-
-            let mut item_restore: BTreeMap<String, i64> = BTreeMap::new();
-            let mut charge_restore: BTreeMap<String, (i64, i64)> = BTreeMap::new();
-            let mut total_disc_restore = 0_i64;
-            let mut total_amt_cancelled = 0_i64;
-            let mut cancelled_ids = Vec::with_capacity(target_invoices.len());
-
-            for (cid, _, bd, _, tot, _, _) in &target_invoices {
-                total_disc_restore += *bd;
-                total_amt_cancelled += *tot;
-                let mut l_stmt = tx.prepare(
-                    "SELECT line_kind, order_item_id, charge_id, qty_thousandths, taxable_minor, tax_total_minor, line_total_minor
-                     FROM invoice_lines WHERE invoice_id = ?1",
-                )?;
-                let lines = l_stmt
-                    .query_map(rusqlite::params![cid], |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, Option<String>>(1)?,
-                            r.get::<_, Option<String>>(2)?,
-                            r.get::<_, i64>(3)?,
-                            r.get::<_, i64>(4)?,
-                            r.get::<_, i64>(5)?,
-                            r.get::<_, i64>(6)?,
-                        ))
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?;
-                drop(l_stmt);
-
-                for (kind, oi_id, ch_id, qty_th, taxable, tax_tot, line_tot) in lines {
-                    if kind == "ITEM"
-                        && let Some(item_id) = oi_id
-                    {
-                        *item_restore.entry(item_id).or_insert(0) += qty_th;
-                    } else if kind == "CHARGE"
-                        && let Some(charge_id) = ch_id
-                    {
-                        let ch_net = if outlet.tax_pricing_mode
-                            == rasava_core::tax::TaxPricingMode::Inclusive
-                        {
-                            line_tot
-                        } else {
-                            taxable
-                        };
-                        let e = charge_restore.entry(charge_id).or_insert((0, 0));
-                        e.0 += ch_net;
-                        e.1 += tax_tot;
-                    }
-                }
-
-                tx.execute(
-                    "UPDATE invoices SET status = 'CANCELLED' WHERE id = ?1",
-                    rusqlite::params![cid],
-                )?;
-                cancelled_ids.push(cid.clone());
-            }
-
-            for (oi_id, qty_dec) in item_restore {
-                let (cur_invoiced_th, cur_invoiced_disc): (i64, i64) = tx
-                    .query_row(
-                        "SELECT invoiced_qty_th, invoiced_discount_minor FROM order_items WHERE id = ?1",
-                        rusqlite::params![oi_id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .unwrap_or((0, 0));
-                let next_th = (cur_invoiced_th - qty_dec).max(0);
-                let next_disc = if next_th == 0 {
-                    0
-                } else if cur_invoiced_th > 0 {
-                    ((i128::from(cur_invoiced_disc) * i128::from(next_th))
-                        / i128::from(cur_invoiced_th)) as i64
-                } else {
-                    0
-                };
-                tx.execute(
-                    "UPDATE order_items SET invoiced_qty_th = ?2, invoiced_discount_minor = ?3 WHERE id = ?1",
-                    rusqlite::params![oi_id, next_th, next_disc],
-                )?;
-            }
-
-            if !charge_restore.is_empty() {
-                let charges_json: String = tx.query_row(
-                    "SELECT applied_charges_json FROM orders WHERE id = ?1",
-                    rusqlite::params![order_id],
-                    |r| r.get(0),
-                )?;
-                let mut charges: Vec<AppliedChargeView> =
-                    serde_json::from_str(&charges_json).unwrap_or_default();
-                for ch in &mut charges {
-                    if let Some((amt_d, tax_d)) = charge_restore.get(&ch.charge_id) {
-                        ch.invoiced_amount_minor = (ch.invoiced_amount_minor - *amt_d).max(0);
-                        ch.invoiced_tax_minor = (ch.invoiced_tax_minor - *tax_d).max(0);
-                    }
-                }
-                tx.execute(
-                    "UPDATE orders SET applied_charges_json = ?2 WHERE id = ?1",
-                    rusqlite::params![order_id, serde_json::to_string(&charges)?],
-                )?;
-            }
-
-            tx.execute(
-                "UPDATE orders
-                 SET status = 'OPEN',
-                     closed_at = NULL,
-                     discount_invoiced_minor = MAX(0, discount_invoiced_minor - ?2),
-                     version = version + 1
-                 WHERE id = ?1 AND status != 'CANCELLED'",
-                rusqlite::params![order_id, total_disc_restore],
+            let (order_id, cancelled_ids, total_amt_cancelled) = cancel_invoice_in_tx(
+                &tx,
+                &outlet,
+                &inv_str,
+                req.expected_order_version,
+                &now_iso,
             )?;
-
-            let table_id: Option<String> = tx
-                .query_row(
-                    "SELECT table_id FROM orders WHERE id = ?1",
-                    rusqlite::params![order_id],
-                    |r| r.get(0),
-                )
-                .ok()
-                .flatten();
-            if let Some(tid) = &table_id {
-                refresh_table_status_tx(&tx, tid, &now_iso)?;
-            }
 
             let approver_tuple = (approver.id != session.staff.id)
                 .then_some((approver.id.to_string(), approver.name.clone()));
@@ -4093,6 +4142,14 @@ pub async fn cancel_invoice(
                 &now_iso,
             )?;
 
+            let table_id: Option<String> = tx
+                .query_row(
+                    "SELECT table_id FROM orders WHERE id = ?1",
+                    rusqlite::params![order_id],
+                    |r| r.get(0),
+                )
+                .ok()
+                .flatten();
             tx.commit()?;
             let tbl_uuid = table_id.as_deref().and_then(|s| Uuid::parse_str(s).ok());
             Ok((order_id, cancelled_ids, tbl_uuid))
@@ -4120,7 +4177,7 @@ pub async fn reopen_order(
     let now_iso = utc_now.to_rfc3339();
     let oid = order_id.to_string();
 
-    let table_uuid = state
+    let (table_uuid, superseded_ids) = state
         .db
         .write(move |conn| {
             let session = load_auth_session(conn, &headers, &secret)?;
@@ -4148,6 +4205,8 @@ pub async fn reopen_order(
                 )));
             }
 
+            let superseded =
+                supersede_unsplit_unpaid_invoices_in_tx(&tx, &outlet, &oid, &now_iso)?;
             tx.execute(
                 "UPDATE orders SET status = 'OPEN', version = version + 1 WHERE id = ?1",
                 rusqlite::params![oid],
@@ -4171,7 +4230,7 @@ pub async fn reopen_order(
                 &now_iso,
             )?;
             tx.commit()?;
-            Ok(table_id.and_then(|s| Uuid::parse_str(&s).ok()))
+            Ok((table_id.and_then(|s| Uuid::parse_str(&s).ok()), superseded))
         })
         .await?;
 
@@ -4180,9 +4239,12 @@ pub async fn reopen_order(
         "ORDER_REOPENED",
         Some(order_id),
         table_uuid,
-        serde_json::json!({}),
+        serde_json::json!({ "superseded_invoice_ids": superseded_ids }),
     );
-    Ok(Json(serde_json::json!({ "status": "OPEN" })))
+    Ok(Json(serde_json::json!({
+        "status": "OPEN",
+        "superseded_invoice_ids": superseded_ids
+    })))
 }
 
 pub async fn refund_invoice(

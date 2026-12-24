@@ -47,6 +47,7 @@ import { ItemCustomizeDialog } from '@/components/pos/ItemCustomizeDialog';
 import { ItemDetailsDialog } from '@/components/pos/ItemDetailsDialog';
 import { OrderBillingPanel } from '@/components/pos/OrderBillingPanel';
 import { SettlePaymentDialog } from '@/components/pos/SettlePaymentDialog';
+import { SplitBillDialog } from '@/components/pos/SplitBillDialog';
 import { DietaryIcon } from '@/components/ui/DietaryIcon';
 import { rasavaApi } from '@/lib/api';
 import { formatMinor, hasPermission } from '@/lib/permissions';
@@ -59,10 +60,12 @@ import {
 import { estimateUnbilledWithStaged } from '@/lib/pricing';
 import { formatReceiptToHtml, printHtmlOrPopup } from '@/lib/print';
 import type {
+  BatchSplitMode,
   CartLine,
   CustomerDto,
   LoginResponse,
   MenuItemDto,
+  OrderInvoiceSummary,
   OrderItemView,
   OrderSummaryView,
   OutletSettingsDto,
@@ -346,7 +349,10 @@ export function PosCartWorkspace({
   const [modQty, setModQty] = useState(1);
   const [detailsItem, setDetailsItem] = useState<MenuItemDto | null>(null);
   const [isSettleOpen, setIsSettleOpen] = useState(false);
+  const [splitInvoiceTarget, setSplitInvoiceTarget] = useState<OrderInvoiceSummary | null>(null);
   const [settleError, setSettleError] = useState<string | null>(null);
+  const [isSplitOpen, setIsSplitOpen] = useState(false);
+  const [splitError, setSplitError] = useState<string | null>(null);
   const [cancelTarget, setCancelTarget] = useState<CancelItemTarget | null>(null);
   const [cancelError, setCancelError] = useState<string | null>(null);
 
@@ -843,6 +849,43 @@ export function PosCartWorkspace({
       }),
   });
 
+  const splitBillMutation = useMutation({
+    mutationFn: async (payload: { split: BatchSplitMode; split_labels: string[] }) => {
+      const targetOrderId = await ensureOrderAndFireStaged();
+      const freshDetail = await rasavaApi.getOrderDetail(
+        serverUrl,
+        session.token,
+        targetOrderId
+      );
+      const docType = outlet?.tax_enabled === false ? 'BILL_OF_SUPPLY' : 'TAX_INVOICE';
+      return rasavaApi.splitInvoices(
+        serverUrl,
+        session.token,
+        targetOrderId,
+        {
+          split: payload.split,
+          doc_type: docType,
+          supply_type: 'B2C',
+          split_labels: payload.split_labels,
+          expected_order_version: freshDetail.version,
+        },
+        crypto.randomUUID()
+      );
+    },
+    onSuccess: (res) => {
+      setIsSplitOpen(false);
+      setSplitError(null);
+      invalidateFloorAndOrders(queryClient);
+      void queryClient.invalidateQueries({ queryKey: ['orders', 'detail'] });
+      toast({ body: `Generated ${res.invoices.length} split bills` });
+    },
+    onError: (err) => {
+      const msg = err instanceof Error ? err.message : 'Unable to split bill';
+      setSplitError(msg);
+      toast({ type: 'error', body: msg });
+    },
+  });
+
   const settleMutation = useMutation({
     mutationFn: async (payload: {
       customer_id?: string | null;
@@ -855,6 +898,29 @@ export function PosCartWorkspace({
         customer_id?: string | null;
       }>;
     }) => {
+      if (splitInvoiceTarget && effectiveOrderId) {
+        const custId = payload.customer_id ?? orderDetail?.customer_id ?? draftCustomerId ?? null;
+        await rasavaApi.recordPayments(serverUrl, session.token, splitInvoiceTarget.id, {
+          tenders: payload.tenders.map((t) => ({
+            ...t,
+            idempotency_key: crypto.randomUUID(),
+            customer_id: t.customer_id ?? custId,
+          })),
+        });
+        const refreshed = await rasavaApi.getOrderDetail(
+          serverUrl,
+          session.token,
+          effectiveOrderId
+        );
+        return {
+          order_id: effectiveOrderId,
+          order_status: refreshed.status,
+          settled_invoice_ids: [splitInvoiceTarget.id],
+          primary_invoice_id: splitInvoiceTarget.id,
+          total_settled_minor: splitInvoiceTarget.total_minor - splitInvoiceTarget.paid_minor,
+        };
+      }
+
       const targetOrderId = await ensureOrderAndFireStaged();
       let freshDetail = await rasavaApi.getOrderDetail(
         serverUrl,
@@ -893,6 +959,7 @@ export function PosCartWorkspace({
     },
     onSuccess: async (result) => {
       setIsSettleOpen(false);
+      setSplitInvoiceTarget(null);
       setIsCartDrawerOpen(false);
       setSettleError(null);
       invalidateFloorAndOrders(queryClient);
@@ -1421,6 +1488,7 @@ export function PosCartWorkspace({
     onFireKot: () => fireMutation.mutate(),
     isFiringKot: fireMutation.isPending,
     onOpenSettleDialog: () => {
+      setSplitInvoiceTarget(null);
       setSettleError(null);
       setIsSettleOpen(true);
     },
@@ -1428,6 +1496,18 @@ export function PosCartWorkspace({
     onGenerateBill:
       requiresTable && canInvoiceOrder ? () => generateBillMutation.mutate() : undefined,
     isGeneratingBill: generateBillMutation.isPending,
+    onOpenSplitDialog:
+      requiresTable && canInvoiceOrder
+        ? () => {
+            setSplitError(null);
+            setIsSplitOpen(true);
+          }
+        : undefined,
+    onSettleInvoice: (inv: OrderInvoiceSummary) => {
+      setSplitInvoiceTarget(inv);
+      setSettleError(null);
+      setIsSettleOpen(true);
+    },
     onPrintBill: printableInvoice ? () => void handlePrintExistingBill() : undefined,
     hasPrintableInvoice: Boolean(printableInvoice),
     onPrintInvoice: (invoiceId: string) => void handlePrintInvoiceById(invoiceId),
@@ -1690,38 +1770,55 @@ export function PosCartWorkspace({
         isOpen={isSettleOpen}
         onClose={() => {
           setIsSettleOpen(false);
+          setSplitInvoiceTarget(null);
           setSettleError(null);
         }}
-        orderLabel={toolbarTitle}
+        orderLabel={
+          splitInvoiceTarget
+            ? `${splitInvoiceTarget.invoice_number}${splitInvoiceTarget.split_label ? ` (${splitInvoiceTarget.split_label})` : ''}`
+            : toolbarTitle
+        }
         outlet={outlet}
         subtotalMinor={
-          unbilledEstimate.unbilledTotalMinor === 0 && activeInvoices.length > 0
-            ? activeInvoices.reduce((s, inv) => s + inv.taxable_minor, 0)
-            : unbilledEstimate.subtotalMinor + unbilledEstimate.stagedSubtotalMinor
+          splitInvoiceTarget
+            ? splitInvoiceTarget.taxable_minor
+            : unbilledEstimate.unbilledTotalMinor === 0 && activeInvoices.length > 0
+              ? activeInvoices.reduce((s, inv) => s + inv.taxable_minor, 0)
+              : unbilledEstimate.subtotalMinor + unbilledEstimate.stagedSubtotalMinor
         }
         chargesMinor={
-          unbilledEstimate.unbilledTotalMinor === 0 && activeInvoices.length > 0
+          splitInvoiceTarget ||
+          (unbilledEstimate.unbilledTotalMinor === 0 && activeInvoices.length > 0)
             ? 0
             : unbilledEstimate.chargesMinor
         }
         discountMinor={
-          unbilledEstimate.unbilledTotalMinor === 0 && activeInvoices.length > 0
+          splitInvoiceTarget ||
+          (unbilledEstimate.unbilledTotalMinor === 0 && activeInvoices.length > 0)
             ? 0
             : unbilledEstimate.discountMinor
         }
         roundOffMinor={
-          unbilledEstimate.unbilledTotalMinor === 0 && activeInvoices.length > 0
-            ? activeInvoices.reduce((s, inv) => s + inv.round_off_minor, 0)
-            : unbilledEstimate.roundOffMinor
+          splitInvoiceTarget
+            ? splitInvoiceTarget.round_off_minor
+            : unbilledEstimate.unbilledTotalMinor === 0 && activeInvoices.length > 0
+              ? activeInvoices.reduce((s, inv) => s + inv.round_off_minor, 0)
+              : unbilledEstimate.roundOffMinor
         }
         taxBreakdown={
-          unbilledEstimate.unbilledTotalMinor === 0 && activeInvoices.length > 0
-            ? activeInvoices.flatMap((inv) => inv.tax_breakdown ?? [])
-            : unbilledEstimate.taxBreakdown
+          splitInvoiceTarget
+            ? splitInvoiceTarget.tax_breakdown ?? []
+            : unbilledEstimate.unbilledTotalMinor === 0 && activeInvoices.length > 0
+              ? activeInvoices.flatMap((inv) => inv.tax_breakdown ?? [])
+              : unbilledEstimate.taxBreakdown
         }
-        grandTotalMinor={orderGrossTotalWithPaidMinor}
-        alreadyPaidMinor={orderDetail?.paid_total_minor ?? 0}
-        hasStagedItems={cart.length > 0}
+        grandTotalMinor={
+          splitInvoiceTarget ? splitInvoiceTarget.total_minor : orderGrossTotalWithPaidMinor
+        }
+        alreadyPaidMinor={
+          splitInvoiceTarget ? splitInvoiceTarget.paid_minor : (orderDetail?.paid_total_minor ?? 0)
+        }
+        hasStagedItems={!splitInvoiceTarget && cart.length > 0}
         guestPhone={draftGuestPhone}
         onChangeGuestPhone={setDraftGuestPhone}
         guestName={draftGuestName}
@@ -1733,6 +1830,35 @@ export function PosCartWorkspace({
         isSettling={settleMutation.isPending}
         errorMessage={settleError}
         onConfirmSettle={(payload) => settleMutation.mutate(payload)}
+      />
+
+      <SplitBillDialog
+        isOpen={isSplitOpen}
+        onClose={() => {
+          setIsSplitOpen(false);
+          setSplitError(null);
+        }}
+        orderLabel={toolbarTitle}
+        outlet={outlet}
+        items={orderDetail?.items ?? []}
+        unbilledTotalMinor={unbilledEstimate.unbilledTotalMinor}
+        hasStagedItems={cart.length > 0}
+        isConfirming={splitBillMutation.isPending}
+        errorMessage={splitError}
+        onPreviewSplit={async (payload) => {
+          if (!effectiveOrderId) {
+            throw new Error('Fire items before previewing split.');
+          }
+          const docType = outlet?.tax_enabled === false ? 'BILL_OF_SUPPLY' : 'TAX_INVOICE';
+          return rasavaApi.previewSplitInvoices(serverUrl, session.token, effectiveOrderId, {
+            split: payload.split,
+            doc_type: docType,
+            supply_type: 'B2C',
+            split_labels: payload.split_labels,
+            expected_order_version: orderDetail?.version,
+          });
+        }}
+        onConfirmSplit={(payload) => splitBillMutation.mutate(payload)}
       />
 
       <CancelKotItemDialog

@@ -36,7 +36,6 @@ import {
   Plus,
   Printer,
   Receipt,
-  RefreshCw,
   RotateCcw,
   Scissors,
   Search,
@@ -47,6 +46,7 @@ import {
   CancelKotItemDialog,
   type CancelItemTarget,
 } from '@/components/pos/CancelKotItemDialog';
+import { SplitBillDialog } from '@/components/pos/SplitBillDialog';
 import { FormDialog, ManagerPinInput } from '@/components/ui/FormDialog';
 import { SidePane } from '@/components/ui/SidePane';
 import { TablePagination } from '@/components/ui/TablePagination';
@@ -65,14 +65,12 @@ import type {
   BatchSplitMode,
   CustomerDto,
   InvoiceDocType,
-  InvoiceLineSplitInput,
   InvoiceReceiptDto,
   LoginResponse,
   OrderInvoiceSummary,
   OrderItemView,
   OrderSummaryView,
   OutletSettingsDto,
-  SplitPreviewResponse,
   SupplyType,
 } from '@/lib/types';
 
@@ -142,14 +140,7 @@ export function OrdersBillingPage({
 
   // Petpooja Split dialog
   const [isSplitOpen, setIsSplitOpen] = useState(false);
-  const [splitMode, setSplitMode] = useState<'EQUAL' | 'PERCENTAGES' | 'AMOUNTS' | 'ITEMS'>('EQUAL');
-  const [equalParts, setEqualParts] = useState<number>(2);
-  const [percentSharesStr, setPercentSharesStr] = useState('50, 50');
-  const [amountSharesStr, setAmountSharesStr] = useState('');
-  const [splitQtyState, setSplitQtyState] = useState<
-    Record<string, { bucket: number; qty: number }>
-  >({});
-  const [splitPreview, setSplitPreview] = useState<SplitPreviewResponse | null>(null);
+  const [splitError, setSplitError] = useState<string | null>(null);
 
   // Payment settlement dialog
   const [payInvoice, setPayInvoice] = useState<OrderInvoiceSummary | null>(null);
@@ -171,7 +162,7 @@ export function OrdersBillingPage({
     setPayInvoice(null);
     setRefundInvoice(null);
     setIsSplitOpen(false);
-    setSplitPreview(null);
+    setSplitError(null);
     setReceiptData(null);
     setVoidTarget(null);
     setCompTarget(null);
@@ -484,91 +475,6 @@ export function OrdersBillingPage({
     onError: (err) => toast({ body: err instanceof Error ? err.message : 'Invoice generation failed' }),
   });
 
-  const buildSplitPayload = (): { split: BatchSplitMode; split_labels: string[] } => {
-    if (splitMode === 'EQUAL') {
-      const parts = Math.max(2, Math.min(20, equalParts));
-      return {
-        split: { mode: 'EQUAL', parts },
-        split_labels: Array.from({ length: parts }, (_, i) => `Split ${i + 1}/${parts}`),
-      };
-    }
-    if (splitMode === 'PERCENTAGES') {
-      const pcts = percentSharesStr
-        .split(',')
-        .map((s) => Number(s.trim()))
-        .filter((n) => !Number.isNaN(n) && n > 0);
-      return {
-        split: { mode: 'PERCENTAGES', bps_shares: pcts.map((p) => Math.round(p * 100)) },
-        split_labels: pcts.map((p, i) => `Split ${i + 1} (${p}%)`),
-      };
-    }
-    if (splitMode === 'AMOUNTS') {
-      const amts = amountSharesStr
-        .split(',')
-        .map((s) => Number(s.trim()))
-        .filter((n) => !Number.isNaN(n) && n > 0);
-      return {
-        split: { mode: 'AMOUNTS', minor_shares: amts.map((a) => Math.round(a * minorScale)) },
-        split_labels: amts.map((_, i) => `Split ${i + 1}`),
-      };
-    }
-    const grouped = new Map<number, InvoiceLineSplitInput[]>();
-    for (const item of detail?.items ?? []) {
-      const remainingTh = item.qty_thousandths - item.invoiced_qty_th;
-      if (remainingTh <= 0 || isVoidKotStatus(item.kot_status)) continue;
-      const entry = splitQtyState[item.id];
-      const bucket = entry?.bucket ?? 1;
-      const selectedQtyTh =
-        entry !== undefined
-          ? Math.min(remainingTh, Math.max(0, Math.round(entry.qty * 1000)))
-          : remainingTh;
-      if (selectedQtyTh <= 0) continue;
-      const arr = grouped.get(bucket) ?? [];
-      arr.push({ order_item_id: item.id, qty_thousandths: selectedQtyTh });
-      grouped.set(bucket, arr);
-    }
-    const entries = Array.from(grouped.entries()).sort((a, b) => a[0] - b[0]);
-    return {
-      split: { mode: 'ITEMS', groups: entries.map((e) => e[1]) },
-      split_labels: entries.map((e) => `Split ${e[0]}`),
-    };
-  };
-
-  const splitValidationError = useMemo(() => {
-    if (!isSplitOpen) return null;
-    if (splitMode === 'EQUAL') {
-      if (equalParts < 2 || equalParts > 20) return 'Choose between 2 and 20 equal splits.';
-      return null;
-    }
-    if (splitMode === 'PERCENTAGES') {
-      const pcts = percentSharesStr
-        .split(',')
-        .map((s) => Number(s.trim()))
-        .filter((n) => Number.isFinite(n) && n > 0);
-      if (pcts.length < 2) return 'Enter at least 2 percentage shares.';
-      const sum = pcts.reduce((a, b) => a + b, 0);
-      if (Math.abs(sum - 100) > 0.05) return `Percentages must sum to 100% (currently ${sum.toFixed(2)}%).`;
-      return null;
-    }
-    if (splitMode === 'AMOUNTS') {
-      const amts = amountSharesStr
-        .split(',')
-        .map((s) => Number(s.trim()))
-        .filter((n) => Number.isFinite(n) && n > 0);
-      if (amts.length < 2) return 'Enter at least 2 positive amounts.';
-      return null;
-    }
-    const selectedItemsCount = (detail?.items ?? []).reduce((cnt, item) => {
-      const remainingTh = item.qty_thousandths - item.invoiced_qty_th;
-      if (remainingTh <= 0 || isVoidKotStatus(item.kot_status)) return cnt;
-      const entry = splitQtyState[item.id];
-      const q = entry !== undefined ? entry.qty : remainingTh / 1000;
-      return q > 0 ? cnt + 1 : cnt;
-    }, 0);
-    if (selectedItemsCount === 0) return 'Select at least 1 unbilled item quantity to split.';
-    return null;
-  }, [amountSharesStr, detail?.items, equalParts, isSplitOpen, percentSharesStr, splitMode, splitQtyState]);
-
   const payValidationError = useMemo(() => {
     if (!payInvoice) return null;
     const dueMinor = Math.max(0, payInvoice.total_minor - payInvoice.paid_minor);
@@ -608,47 +514,33 @@ export function OrdersBillingPage({
       ? `Refund amount must be between 0.01 and ${formatMinor(refundMaxMinor, outlet?.currency_symbol, outlet?.minor_unit_decimals)}.`
       : null;
 
-  const previewSplitMutation = useMutation({
-    mutationFn: () => {
-      const { split, split_labels } = buildSplitPayload();
-      return rasavaApi.previewSplitInvoices(serverUrl, session.token, detail!.id, {
-        split,
-        doc_type: docType,
-        supply_type: supplyType,
-        buyer_tax_id: buyerTaxId.trim() || null,
-        split_labels,
-        expected_order_version: detail!.version,
-      });
-    },
-    onSuccess: (res) => setSplitPreview(res),
-    onError: (err) => toast({ body: err instanceof Error ? err.message : 'Preview split failed' }),
-  });
-
   const confirmSplitMutation = useMutation({
-    mutationFn: () => {
-      const { split, split_labels } = buildSplitPayload();
-      return rasavaApi.splitInvoices(
+    mutationFn: (payload: { split: BatchSplitMode; split_labels: string[] }) =>
+      rasavaApi.splitInvoices(
         serverUrl,
         session.token,
         detail!.id,
         {
-          split,
+          split: payload.split,
           doc_type: docType,
           supply_type: supplyType,
           buyer_tax_id: buyerTaxId.trim() || null,
-          split_labels,
+          split_labels: payload.split_labels,
           expected_order_version: detail!.version,
         },
         crypto.randomUUID()
-      );
-    },
+      ),
     onSuccess: (res) => {
       invalidateBillingQueries(queryClient);
       setIsSplitOpen(false);
-      setSplitPreview(null);
+      setSplitError(null);
       toast({ body: `Generated ${res.invoices.length} split invoices` });
     },
-    onError: (err) => toast({ body: err instanceof Error ? err.message : 'Split billing failed' }),
+    onError: (err) => {
+      const msg = err instanceof Error ? err.message : 'Split billing failed';
+      setSplitError(msg);
+      toast({ type: 'error', body: msg });
+    },
   });
 
   const payMutation = useMutation({
@@ -978,7 +870,7 @@ export function OrdersBillingPage({
             setPayInvoice(null);
             setRefundInvoice(null);
             setIsSplitOpen(false);
-            setSplitPreview(null);
+            setSplitError(null);
             setReceiptData(null);
           }
         }}
@@ -1281,28 +1173,12 @@ export function OrdersBillingPage({
                       onClick={() => billAllMutation.mutate()}
                     />
                     <Button
-                      label="Split Bill (Petpooja)"
+                      label="Split Bill"
                       variant="secondary"
                       size="sm"
                       icon={<Icon icon={Scissors} size="sm" />}
                       onClick={() => {
-                        const nextQtyState: Record<string, { bucket: number; qty: number }> = {};
-                        detail.items
-                          .filter(
-                            (it) =>
-                              !isVoidKotStatus(it.kot_status) &&
-                              it.qty_thousandths > it.invoiced_qty_th
-                          )
-                          .forEach((it, idx) => {
-                            nextQtyState[it.id] = {
-                              bucket: (idx % 2) + 1,
-                              qty: Number(
-                                ((it.qty_thousandths - it.invoiced_qty_th) / 1000).toFixed(3)
-                              ),
-                            };
-                          });
-                        setSplitQtyState(nextQtyState);
-                        setSplitPreview(null);
+                        setSplitError(null);
                         setIsSplitOpen(true);
                       }}
                     />
@@ -1440,166 +1316,30 @@ export function OrdersBillingPage({
         )}
       </SidePane>
 
-      {/* Split Modal */}
-      <FormDialog
+      <SplitBillDialog
         isOpen={isSplitOpen}
         onClose={() => {
           setIsSplitOpen(false);
-          setSplitPreview(null);
+          setSplitError(null);
         }}
-        width={600}
-        title="Split Order Into Multiple Invoices"
-        subtitle="Equal, Percentage, Amount, or Item-by-Item splitting with live tax preview."
-        submitLabel="Create Split Invoices"
-        isSubmitDisabled={Boolean(splitValidationError)}
-        isSubmitting={confirmSplitMutation.isPending}
-        onSubmit={() => confirmSplitMutation.mutate()}
-      >
-        <SegmentedControl
-          value={splitMode}
-          onChange={(v) => {
-            setSplitMode(v as 'EQUAL' | 'PERCENTAGES' | 'AMOUNTS' | 'ITEMS');
-            setSplitPreview(null);
-          }}
-          label="Split Mode"
-          layout="fill"
-        >
-          <SegmentedControlItem value="EQUAL" label="Equal" />
-          <SegmentedControlItem value="PERCENTAGES" label="Percent %" />
-          <SegmentedControlItem value="AMOUNTS" label="Amounts" />
-          <SegmentedControlItem value="ITEMS" label="By Item" />
-        </SegmentedControl>
-
-        {splitMode === 'EQUAL' && (
-          <NumberInput
-            label="Number of Equal Invoices"
-            value={equalParts}
-            min={2}
-            max={20}
-            onChange={(v) => {
-              setEqualParts(v ?? 2);
-              setSplitPreview(null);
-            }}
-            width="100%"
-          />
-        )}
-        {splitMode === 'PERCENTAGES' && (
-          <TextInput
-            label="Percentage Shares (comma-separated, sums to 100)"
-            placeholder="50, 50"
-            value={percentSharesStr}
-            onChange={(v) => {
-              setPercentSharesStr(v);
-              setSplitPreview(null);
-            }}
-            width="100%"
-          />
-        )}
-        {splitMode === 'AMOUNTS' && (
-          <TextInput
-            label={`Amount Shares (${outlet?.currency_symbol ?? ''})`}
-            placeholder="500, 350"
-            value={amountSharesStr}
-            onChange={(v) => {
-              setAmountSharesStr(v);
-              setSplitPreview(null);
-            }}
-            width="100%"
-          />
-        )}
-        {splitMode === 'ITEMS' && (
-          <VStack gap={2} width="100%">
-            {(detail?.items ?? [])
-              .filter(
-                (i) => !isVoidKotStatus(i.kot_status) && i.qty_thousandths > i.invoiced_qty_th
-              )
-              .map((item) => {
-                const maxQty = Number(
-                  ((item.qty_thousandths - item.invoiced_qty_th) / 1000).toFixed(3)
-                );
-                const cur = splitQtyState[item.id] ?? { bucket: 1, qty: maxQty };
-                return (
-                  <HStack key={item.id} justify="between" vAlign="center" gap={2} width="100%">
-                    <Text type="body" size="sm" style={{ flex: 1 }}>
-                      {item.name} (max {maxQty})
-                    </Text>
-                    <NumberInput
-                      label="Qty"
-                      isLabelHidden
-                      value={cur.qty}
-                      min={0}
-                      max={maxQty}
-                      step={1}
-                      onChange={(v) => {
-                        setSplitQtyState((prev) => ({
-                          ...prev,
-                          [item.id]: {
-                            bucket: prev[item.id]?.bucket ?? 1,
-                            qty: Math.min(maxQty, Math.max(0, v ?? 0)),
-                          },
-                        }));
-                        setSplitPreview(null);
-                      }}
-                      width={86}
-                    />
-                    <NumberInput
-                      label="Split #"
-                      isLabelHidden
-                      value={cur.bucket}
-                      min={1}
-                      max={8}
-                      onChange={(v) => {
-                        setSplitQtyState((prev) => ({
-                          ...prev,
-                          [item.id]: {
-                            bucket: Math.max(1, Math.min(8, v ?? 1)),
-                            qty: prev[item.id]?.qty ?? maxQty,
-                          },
-                        }));
-                        setSplitPreview(null);
-                      }}
-                      width={80}
-                    />
-                  </HStack>
-                );
-              })}
-          </VStack>
-        )}
-
-        {splitValidationError && (
-          <Banner status="warning" container="section" title={splitValidationError} />
-        )}
-
-        <Button
-          label="Preview Split Tax Breakdown"
-          variant="secondary"
-          size="sm"
-          icon={<Icon icon={RefreshCw} size="sm" />}
-          isDisabled={Boolean(splitValidationError)}
-          isLoading={previewSplitMutation.isPending}
-          onClick={() => previewSplitMutation.mutate()}
-        />
-
-        {splitPreview &&
-          splitPreview.parts.map((part) => (
-            <Card key={part.label} variant="muted" padding={3} elevation="none" width="100%">
-              <HStack justify="between" vAlign="center" width="100%">
-                <VStack gap={0.5}>
-                  <Text type="body" size="sm" weight="semibold">
-                    {part.label}
-                  </Text>
-                  <Text type="label" color="secondary">
-                    Taxable {formatMinor(part.taxable_minor, outlet?.currency_symbol, outlet?.minor_unit_decimals)} + Tax{' '}
-                    {formatMinor(part.tax_total_minor, outlet?.currency_symbol, outlet?.minor_unit_decimals)}
-                  </Text>
-                </VStack>
-                <Text type="body" weight="bold">
-                  {formatMinor(part.total_minor, outlet?.currency_symbol, outlet?.minor_unit_decimals)}
-                </Text>
-              </HStack>
-            </Card>
-          ))}
-      </FormDialog>
+        orderLabel={detail?.order_number ?? 'Order'}
+        outlet={outlet}
+        items={detail?.items ?? []}
+        unbilledTotalMinor={detail?.preview_total_minor ?? 0}
+        isConfirming={confirmSplitMutation.isPending}
+        errorMessage={splitError}
+        onPreviewSplit={(payload) =>
+          rasavaApi.previewSplitInvoices(serverUrl, session.token, detail!.id, {
+            split: payload.split,
+            doc_type: docType,
+            supply_type: supplyType,
+            buyer_tax_id: buyerTaxId.trim() || null,
+            split_labels: payload.split_labels,
+            expected_order_version: detail!.version,
+          })
+        }
+        onConfirmSplit={(payload) => confirmSplitMutation.mutate(payload)}
+      />
 
       {/* Settle Payment Dialog */}
       <FormDialog

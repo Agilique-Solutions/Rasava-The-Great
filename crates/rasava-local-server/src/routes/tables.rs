@@ -753,6 +753,16 @@ pub async fn reopen_table(
                 ));
             }
 
+            let billed_order_ids: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id FROM orders WHERE table_id = ?1 AND status = 'BILLED'",
+                )?;
+                stmt.query_map(rusqlite::params![id_str], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            for oid in &billed_order_ids {
+                super::orders::supersede_unsplit_unpaid_invoices_in_tx(&tx, &outlet, oid, &now_iso)?;
+            }
             let billed_updated = tx.execute(
                 "UPDATE orders SET status = 'OPEN', version = version + 1
                  WHERE table_id = ?1 AND status = 'BILLED'",

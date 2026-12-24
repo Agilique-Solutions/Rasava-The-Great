@@ -1649,7 +1649,8 @@ mod tests {
         assert_eq!(detail_reopened["preview_total_minor"], 35_700);
         assert_eq!(detail_reopened["status"], "OPEN");
 
-        // Re-generate Bill #1b (35,700), then reopen table + add Paneer (340 + 5% = 357) -> Bill #2 must NOT re-charge Table Fee!
+        // Generate Bill #1b (35,700), verify overpayment rejection, then reopen table:
+        // Petpooja consolidation supersedes unpaid unsplit Bill #1b -> adding Paneer yields ONE consolidated 71,400 invoice!
         let (st, inv1b) = call_json(
             &mut app,
             "POST",
@@ -1672,6 +1673,31 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(inv1b["total_minor"], 35_700);
+
+        // Overpaying inv1b must be rejected
+        let inv1b_id = inv1b["invoice_id"].as_str().unwrap();
+        let (st, _) = call_json(
+            &mut app,
+            "POST",
+            &format!("/invoices/{inv1b_id}/payments"),
+            Some(&token),
+            Some(
+                serde_json::to_value(RecordPaymentsRequest {
+                    tenders: vec![RecordPaymentRequest {
+                        tender_type: "CASH".into(),
+                        amount_minor: 40_000,
+                        tendered_minor: None,
+                        tip_minor: 0,
+                        psp_ref: None,
+                        idempotency_key: "overpay-1".into(),
+                        customer_id: None,
+                    }],
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
 
         let (st, _) = call_json(
             &mut app,
@@ -1707,32 +1733,11 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
 
-        // Overpaying inv1b must be rejected
-        let inv1b_id = inv1b["invoice_id"].as_str().unwrap();
-        let (st, _) = call_json(
-            &mut app,
-            "POST",
-            &format!("/invoices/{inv1b_id}/payments"),
-            Some(&token),
-            Some(
-                serde_json::to_value(RecordPaymentsRequest {
-                    tenders: vec![RecordPaymentRequest {
-                        tender_type: "CASH".into(),
-                        amount_minor: 40_000,
-                        tendered_minor: None,
-                        tip_minor: 0,
-                        psp_ref: None,
-                        idempotency_key: "overpay-1".into(),
-                        customer_id: None,
-                    }],
-                })
-                .unwrap(),
-            ),
-        )
-        .await;
-        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let (st, detail_consolidated) = call_json(&mut app, "GET", &format!("/orders/{order_id}"), Some(&token), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(detail_consolidated["preview_total_minor"], 71_400);
 
-        // Atomic settle_order creates Bill #2 for Paneer ONLY (35,700, no duplicate Table Fee!) and settles both inv1b + Bill #2 (total 71,400)!
+        // Atomic settle_order creates 1 consolidated invoice (71,400, single Table Fee!) and vacates table
         let (st, settled) = call_json(
             &mut app,
             "POST",
@@ -1752,6 +1757,141 @@ mod tests {
         assert_eq!(st, StatusCode::OK, "settle err: {settled}");
         assert_eq!(settled["order_status"], "CLOSED");
         assert_eq!(settled["total_settled_minor"], 71_400);
+
+        // Partially paid invoice stays preserved across reopen -> Bill #2 must NOT double-charge Table Fee!
+        let (st, seat2) = call_json(
+            &mut app,
+            "POST",
+            &format!("/tables/{t1_id}/seat"),
+            Some(&token),
+            Some(serde_json::json!({ "pax": 2, "guest_name": "SplitTab" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let oid2 = seat2["order_id"].as_str().unwrap();
+        let (st, _) = call_json(
+            &mut app,
+            "POST",
+            &format!("/orders/{oid2}/fire-kot"),
+            Some(&token),
+            Some(
+                serde_json::to_value(FireKotRequest {
+                    note: None,
+                    cart_items: vec![FireKotCartItemInput {
+                        menu_item_id: paneer_id,
+                        qty_thousandths: 1000,
+                        note: None,
+                        seat_number: None,
+                        selected_modifiers: vec![],
+                    }],
+                    charge_ids: vec![],
+                    expected_version: None,
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, inv2) = call_json(
+            &mut app,
+            "POST",
+            &format!("/orders/{oid2}/invoice"),
+            Some(&token),
+            Some(
+                serde_json::to_value(CreateInvoiceRequest {
+                    doc_type: InvoiceDocType::TaxInvoice,
+                    supply_type: SupplyType::B2c,
+                    buyer_tax_id: None,
+                    tax_jurisdiction_code: None,
+                    bill_discount_minor: 0,
+                    split_label: None,
+                    items: vec![],
+                    expected_order_version: None,
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let inv2_id = inv2["invoice_id"].as_str().unwrap();
+        let (st, _) = call_json(
+            &mut app,
+            "POST",
+            &format!("/invoices/{inv2_id}/payments"),
+            Some(&token),
+            Some(
+                serde_json::to_value(RecordPaymentsRequest {
+                    tenders: vec![RecordPaymentRequest {
+                        tender_type: "CASH".into(),
+                        amount_minor: 10_000,
+                        tendered_minor: None,
+                        tip_minor: 0,
+                        psp_ref: None,
+                        idempotency_key: "partial-pay-2".into(),
+                        customer_id: None,
+                    }],
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = call_json(
+            &mut app,
+            "POST",
+            &format!("/tables/{t1_id}/reopen"),
+            Some(&token),
+            Some(serde_json::to_value(ReopenTableRequest { override_pin: None, expected_version: None }).unwrap()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = call_json(
+            &mut app,
+            "POST",
+            &format!("/orders/{oid2}/fire-kot"),
+            Some(&token),
+            Some(
+                serde_json::to_value(FireKotRequest {
+                    note: None,
+                    cart_items: vec![FireKotCartItemInput {
+                        menu_item_id: paneer_id,
+                        qty_thousandths: 1000,
+                        note: None,
+                        seat_number: None,
+                        selected_modifiers: vec![],
+                    }],
+                    charge_ids: vec![],
+                    expected_version: None,
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, d2) = call_json(&mut app, "GET", &format!("/orders/{oid2}"), Some(&token), None).await;
+        assert_eq!(st, StatusCode::OK);
+        // Inv2 (35,700, 10k paid => 25,700 due) preserved + supplementary Paneer (35,700, no duplicate Table Fee!)
+        assert_eq!(d2["preview_total_minor"], 35_700);
+        assert_eq!(d2["balance_due_minor"], 61_400);
+        let (st, s2) = call_json(
+            &mut app,
+            "POST",
+            &format!("/orders/{oid2}/settle"),
+            Some(&token),
+            Some(serde_json::json!({
+                "tenders": [{
+                    "tender_type": "CASH",
+                    "amount_minor": 61400,
+                    "tendered_minor": 61400,
+                    "tip_minor": 0,
+                    "idempotency_key": "settle-order-cash-2"
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "settle2 err: {s2}");
+        assert_eq!(s2["order_status"], "CLOSED");
+        assert_eq!(s2["total_settled_minor"], 61_400);
 
         let (st, tbls_after) = call_json(&mut app, "GET", "/tables", Some(&token), None).await;
         assert_eq!(st, StatusCode::OK);
